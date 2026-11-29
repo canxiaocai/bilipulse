@@ -4,7 +4,7 @@ import json
 import threading
 import time
 from typing import Any, AsyncIterator, Optional
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.auth import get_admin_status_payload, refresh_admin_session_cookie_if_needed
@@ -21,6 +21,8 @@ SNAPSHOTS_ALL_CACHE_TTL_SEC = 60.0
 VIDEO_HISTORY_CACHE_MAX_ENTRIES = 256
 VIDEO_HISTORY_WINDOW_CACHE_TTL_SEC = 20.0
 VIDEO_HISTORY_ALL_CACHE_TTL_SEC = 120.0
+LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES = 128
+LAUNCH_BENCHMARK_CACHE_TTL_SEC = 30.0
 
 
 def _get_named_cache(
@@ -38,6 +40,12 @@ def _get_named_cache(
 
 def _get_video_history_cache(request: Request) -> tuple[OrderedDict[Any, Any], threading.Lock]:
     return _get_named_cache(request, "video_history_cache", "video_history_cache_lock")
+
+
+def _get_launch_benchmark_cache(
+    request: Request,
+) -> tuple[OrderedDict[Any, Any], threading.Lock]:
+    return _get_named_cache(request, "launch_benchmark_cache", "launch_benchmark_cache_lock")
 
 
 def _get_dashboard_cache(request: Request) -> tuple[OrderedDict[Any, Any], threading.Lock]:
@@ -478,6 +486,64 @@ async def get_video_history(
         "history": history,
         "downsampled": downsampled,
     }
+
+
+@router.get("/videos/{bvid}/launch-benchmark")
+async def get_video_launch_benchmark(
+    request: Request,
+    response: Response,
+    bvid: str,
+    hours: Optional[float] = Query(
+        default=None,
+        ge=0.5,
+        le=168.0,
+        description="Post-publication checkpoint in hours; omit to auto-align with current video age",
+    ),
+) -> dict[str, Any]:
+    """Compare a video's early launch metrics against same-account peers at the same post-pub age."""
+    _apply_no_store_headers(request, response)
+    db = request.app.state.db
+    event_bus = getattr(request.app.state, "event_bus", None)
+    cache, cache_lock = _get_launch_benchmark_cache(request)
+
+    normalized_hours = round(float(hours), 1) if hours is not None else None
+    stamp = (
+        event_bus.revision if event_bus is not None else 0,
+        getattr(db, "write_version", 0),
+        int(time.time()) // 60 if normalized_hours is None else 0,
+    )
+    cache_key = (bvid, normalized_hours)
+    now_mono = time.monotonic()
+
+    with cache_lock:
+        entry = cache.get(cache_key)
+        if entry is not None:
+            cached_stamp, cached_at, cached_payload = entry
+            if cached_stamp == stamp and (now_mono - cached_at) < LAUNCH_BENCHMARK_CACHE_TTL_SEC:
+                cache.move_to_end(cache_key)
+                return cached_payload
+            cache.pop(cache_key, None)
+
+    def _load() -> Optional[dict[str, Any]]:
+        return db.get_video_launch_benchmark(bvid, hours=normalized_hours)
+
+    payload = await asyncio.to_thread(_load)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="未找到该视频记录")
+
+    end_stamp = (
+        event_bus.revision if event_bus is not None else 0,
+        getattr(db, "write_version", 0),
+        int(time.time()) // 60 if normalized_hours is None else 0,
+    )
+    if end_stamp == stamp:
+        with cache_lock:
+            cache[cache_key] = (stamp, time.monotonic(), payload)
+            cache.move_to_end(cache_key)
+            while len(cache) > LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+
+    return payload
 
 
 @router.get("/crawl-logs")

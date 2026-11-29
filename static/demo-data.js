@@ -1272,3 +1272,138 @@ export function getDemoLogs(stateOrDataset, limit = 30) {
   const ds = resolveDataset(stateOrDataset);
   return ds.allSnapshots.slice(-limit).reverse();
 }
+
+export function getDemoVideoLaunchBenchmark(stateOrDataset, bvid, hours = null) {
+  const ds = resolveDataset(stateOrDataset);
+  const videos = Array.isArray(ds.videos) ? ds.videos : [];
+  const targetVid = videos.find((v) => v.bvid === bvid) || videos[0];
+  if (!targetVid) return null;
+
+  const nowTs = Math.floor(Date.now() / 1000);
+  const targetPub = Number(targetVid.pubdate || nowTs - 8 * 3600);
+  const targetAgeH = Math.max(0.5, (nowTs - targetPub) / 3600);
+  const resolvedHours =
+    hours == null
+      ? targetAgeH < 48
+        ? Number(Math.max(0.5, targetAgeH).toFixed(1))
+        : 24
+      : Number(Math.max(0.5, Math.min(168, Number(hours))).toFixed(1));
+  const mode =
+    hours == null && targetAgeH < 48
+      ? "same_age"
+      : targetAgeH < 72 && Math.abs(resolvedHours - Number(targetAgeH.toFixed(1))) <= 0.15
+        ? "same_age"
+        : "preset";
+
+  // Synthetic early-curve ratio as a smooth function of hours
+  const ratioForHour = (h, seed) => {
+    const base = Math.min(0.92, Math.pow(Math.max(0.5, h) / 72, 0.62));
+    const jitter = 0.8 + ((seed % 41) / 40) * 0.4;
+    return Math.min(0.95, Math.max(0.03, base * jitter));
+  };
+
+  const makeEntry = (v, idx, isTarget) => {
+    const finalPlay = Math.max(500, Number(v.play_count || 10000));
+    const pub = Number(v.pubdate || nowTs - (idx + 2) * 86400);
+    const ageH = Math.max(0.5, (nowTs - pub) / 3600);
+    const reached = ageH >= resolvedHours - 0.25;
+    const effH = reached ? resolvedHours : Number(ageH.toFixed(1));
+    const seed = String(v.bvid || idx)
+      .split("")
+      .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const cpPlay = isTarget && !reached
+      ? Math.round(finalPlay * ratioForHour(effH, seed))
+      : Math.round(finalPlay * ratioForHour(resolvedHours, seed));
+    const maxOnl = Math.max(
+      2,
+      Math.round((Number(v.last_online_count || 12) * 1.45) * Math.min(1.6, Math.pow(effH / 8, 0.28)))
+    );
+    const likeCnt = Number(v.like_count || Math.round(finalPlay * 0.065));
+    return {
+      bvid: v.bvid,
+      title: v.title || v.bvid,
+      pubdate: pub,
+      duration: Number(v.duration || 100),
+      age_hours: Number(ageH.toFixed(1)),
+      checkpoint_play: cpPlay,
+      checkpoint_max_online: maxOnl,
+      checkpoint_actual_hours: effH,
+      final_play: finalPlay,
+      play_count_7d: finalPlay,
+      like_count: likeCnt,
+      coin_count: Number(v.coin_count || Math.round(likeCnt * 0.14)),
+      reply_count: Number(v.reply_count || Math.round(likeCnt * 0.04)),
+      like_rate: finalPlay > 0 ? Number(((likeCnt * 100) / finalPlay).toFixed(2)) : 0,
+      tier: isTarget ? "target" : "low",
+      is_target: isTarget,
+      reached_checkpoint: reached,
+    };
+  };
+
+  const target = makeEntry(targetVid, 0, true);
+  const peers = videos
+    .filter((v) => v.bvid !== targetVid.bvid)
+    .map((v, idx) => makeEntry(v, idx + 1, false));
+
+  const sortedPlays = peers.map((p) => p.final_play).sort((a, b) => a - b);
+  const hitPlay = sortedPlays.length
+    ? sortedPlays[Math.floor((sortedPlays.length - 1) * 0.72)]
+    : 50000;
+  const midPlay = sortedPlays.length
+    ? sortedPlays[Math.floor((sortedPlays.length - 1) * 0.35)]
+    : 15000;
+
+  let hitCount = 0;
+  let midCount = 0;
+  let lowCount = 0;
+  const hitPeers = [];
+  for (const p of peers) {
+    if (p.final_play >= hitPlay) {
+      p.tier = "hit";
+      hitCount += 1;
+      hitPeers.push(p);
+    } else if (p.final_play >= midPlay) {
+      p.tier = "mid";
+      midCount += 1;
+    } else {
+      p.tier = "low";
+      lowCount += 1;
+    }
+  }
+
+  const hitZoneMinPlay =
+    hitPeers.length >= 2 ? Math.min(...hitPeers.map((p) => p.checkpoint_play)) : null;
+  const hitZoneMinOnline =
+    hitPeers.length >= 2 ? Math.min(...hitPeers.map((p) => p.checkpoint_max_online)) : null;
+
+  const lePlay = peers.filter((p) => p.checkpoint_play <= target.checkpoint_play).length;
+  const leOnl = peers.filter((p) => p.checkpoint_max_online <= target.checkpoint_max_online).length;
+
+  return {
+    bvid: target.bvid,
+    uid: ds.settings?.uid || "demo",
+    account_name: ds.settings?.account_name || "示例账号",
+    hours: resolvedHours,
+    mode,
+    target_age_hours: target.age_hours,
+    target_has_birth_tracking: true,
+    target_reached_checkpoint: target.reached_checkpoint,
+    monitoring_started_ts: nowTs - 14 * 86400,
+    thresholds: {
+      hit_play: hitPlay,
+      mid_play: midPlay,
+      hit_zone_min_play: hitZoneMinPlay,
+      hit_zone_min_online: hitZoneMinOnline,
+    },
+    target,
+    peers,
+    peer_count: peers.length,
+    summary: {
+      hit_count: hitCount,
+      mid_count: midCount,
+      low_count: lowCount,
+      play_percentile: peers.length ? Number(((lePlay * 100) / peers.length).toFixed(1)) : null,
+      online_percentile: peers.length ? Number(((leOnl * 100) / peers.length).toFixed(1)) : null,
+    },
+  };
+}

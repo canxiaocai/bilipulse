@@ -3354,6 +3354,387 @@ class Database:
         )
         return items
 
+    @staticmethod
+    def _nice_play_threshold(value: float, *, floor_val: int = 1000) -> int:
+        steps = (
+            1000,
+            2000,
+            3000,
+            5000,
+            8000,
+            10000,
+            15000,
+            20000,
+            30000,
+            50000,
+            70000,
+            100000,
+            150000,
+            200000,
+            300000,
+            500000,
+            1000000,
+            2000000,
+        )
+        val = max(float(floor_val), float(value or 0.0))
+        chosen = steps[0]
+        for step in steps:
+            if step <= val * 1.12:
+                chosen = step
+            else:
+                break
+        return max(floor_val, chosen)
+
+    @staticmethod
+    def _query_video_checkpoint_metrics(
+        conn: sqlite3.Connection,
+        bvid: str,
+        pubdate: int,
+        target_ts: int,
+        now_ts: int,
+        tolerance_sec: int,
+        *,
+        fallback_play: Optional[int] = None,
+        fallback_online: int = 0,
+    ) -> tuple[Optional[int], int]:
+        """Resolve (play_count_at_target, max_online_up_to_target) using covering indexes."""
+        window_end = min(now_ts, target_ts + 600)
+        snap_max = conn.execute(
+            """
+            SELECT MAX(online_count)
+            FROM video_online_snapshots
+            WHERE bvid = ? AND collected_at_ts >= ? AND collected_at_ts <= ?
+            """,
+            (bvid, pubdate, window_end),
+        ).fetchone()
+        pulse_max = conn.execute(
+            """
+            SELECT MAX(online_count)
+            FROM video_pulse_snapshots
+            WHERE bvid = ? AND collected_at_ts >= ? AND collected_at_ts <= ?
+            """,
+            (bvid, pubdate, window_end),
+        ).fetchone()
+        max_onl = max(
+            0,
+            int(snap_max[0]) if snap_max and snap_max[0] is not None else 0,
+            int(pulse_max[0]) if pulse_max and pulse_max[0] is not None else 0,
+        )
+        if target_ts >= now_ts - 600:
+            max_onl = max(max_onl, max(0, int(fallback_online or 0)))
+
+        # If checkpoint is still in the future, return live play fallback when requested
+        if now_ts < target_ts:
+            if fallback_play is not None:
+                return max(0, int(fallback_play)), max_onl
+            return None, max_onl
+
+        def _pick_bound(is_pre: bool) -> Optional[tuple[int, int]]:
+            op = "<=" if is_pre else ">="
+            order = "DESC" if is_pre else "ASC"
+            s_row = conn.execute(
+                f"""
+                SELECT collected_at_ts, play_count
+                FROM video_online_snapshots
+                WHERE bvid = ? AND play_count IS NOT NULL AND collected_at_ts {op} ?
+                ORDER BY collected_at_ts {order}
+                LIMIT 1
+                """,
+                (bvid, target_ts),
+            ).fetchone()
+            p_row = conn.execute(
+                f"""
+                SELECT collected_at_ts, play_count
+                FROM video_pulse_snapshots
+                WHERE bvid = ? AND play_count IS NOT NULL AND collected_at_ts {op} ?
+                ORDER BY collected_at_ts {order}
+                LIMIT 1
+                """,
+                (bvid, target_ts),
+            ).fetchone()
+            cands = []
+            for row in (s_row, p_row):
+                if row is not None and row[0] is not None and row[1] is not None:
+                    cands.append((int(row[0]), max(0, int(row[1]))))
+            if not cands:
+                return None
+            return max(cands, key=lambda x: x[0]) if is_pre else min(cands, key=lambda x: x[0])
+
+        pre = _pick_bound(True)
+        post = _pick_bound(False)
+
+        pre_ok = (
+            pre is not None
+            and pre[0] >= pubdate
+            and (target_ts - pre[0]) <= tolerance_sec
+        )
+        post_ok = (
+            post is not None
+            and (post[0] - target_ts) <= tolerance_sec
+        )
+
+        play_val: Optional[int] = None
+        if pre_ok and post_ok:
+            assert pre is not None and post is not None
+            if pre[0] == post[0]:
+                play_val = max(pre[1], post[1])
+            else:
+                ratio = (target_ts - pre[0]) / (post[0] - pre[0])
+                interp = int(round(pre[1] + max(0, post[1] - pre[1]) * ratio))
+                play_val = max(pre[1], interp)
+        elif pre_ok:
+            assert pre is not None
+            play_val = pre[1]
+        elif post_ok:
+            assert post is not None
+            play_val = post[1]
+        elif fallback_play is not None and abs(now_ts - target_ts) <= max(tolerance_sec, 1800):
+            play_val = max(0, int(fallback_play))
+
+        return play_val, max_onl
+
+    def get_video_launch_benchmark(
+        self,
+        bvid: str,
+        hours: Optional[float] = None,
+        max_peers: int = 60,
+        now_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Compare a video's early launch metrics against same-account peers tracked from birth."""
+        now_epoch = int(now_ts if now_ts is not None else time.time())
+        with self.read_connection() as conn:
+            target_row = conn.execute(
+                """
+                SELECT bvid, uid, title, pubdate, duration, play_count,
+                       play_count_7d, play_count_7d_ts, play_count_7d_locked,
+                       like_count, coin_count, reply_count, last_online_count
+                FROM videos
+                WHERE bvid = ?
+                LIMIT 1
+                """,
+                (bvid,),
+            ).fetchone()
+            if target_row is None:
+                return None
+
+            uid = str(target_row["uid"])
+            acc_row = conn.execute(
+                "SELECT account_name FROM monitored_accounts WHERE uid = ? LIMIT 1",
+                (uid,),
+            ).fetchone()
+            account_name = str(acc_row["account_name"]) if acc_row and acc_row["account_name"] else uid
+
+            min_snap_row = conn.execute(
+                "SELECT MIN(collected_at_ts) FROM account_snapshots WHERE uid = ?",
+                (uid,),
+            ).fetchone()
+            monitoring_started_ts = (
+                int(min_snap_row[0])
+                if min_snap_row and min_snap_row[0] is not None
+                else 0
+            )
+
+            target_pub = int(target_row["pubdate"] or 0)
+            target_age_hours = (
+                max(0.0, (now_epoch - target_pub) / 3600.0) if target_pub > 0 else 0.0
+            )
+            if hours is None:
+                if 0 < target_pub and target_age_hours < 48.0:
+                    resolved_hours = round(max(0.5, target_age_hours), 1)
+                    mode = "same_age"
+                else:
+                    resolved_hours = 24.0
+                    mode = "preset"
+            else:
+                resolved_hours = round(max(0.5, min(168.0, float(hours))), 1)
+                mode = (
+                    "same_age"
+                    if 0 < target_pub
+                    and target_age_hours < 72.0
+                    and abs(resolved_hours - round(max(0.5, target_age_hours), 1)) <= 0.15
+                    else "preset"
+                )
+
+            tol_sec = 1800 if resolved_hours <= 3.0 else (3600 if resolved_hours <= 12.0 else 7200)
+            birth_cutoff_ts = max(0, monitoring_started_ts - 3600) if monitoring_started_ts > 0 else 0
+
+            def _build_entry(row: sqlite3.Row, *, is_target: bool) -> Optional[dict[str, Any]]:
+                v_bvid = str(row["bvid"])
+                v_pub = int(row["pubdate"] or 0)
+                if v_pub <= 0:
+                    return None
+                v_age_h = max(0.0, (now_epoch - v_pub) / 3600.0)
+                v_target_ts = v_pub + int(round(resolved_hours * 3600))
+                reached = now_epoch >= v_target_ts - 900
+
+                # Historical peers must have been tracked since birth and reached the checkpoint
+                if not is_target:
+                    if birth_cutoff_ts > 0 and v_pub < birth_cutoff_ts:
+                        return None
+                    if not reached:
+                        return None
+
+                play_val, max_onl = self._query_video_checkpoint_metrics(
+                    conn,
+                    v_bvid,
+                    v_pub,
+                    v_target_ts,
+                    now_epoch,
+                    tol_sec,
+                    fallback_play=int(row["play_count"] or 0) if is_target else None,
+                    fallback_online=int(row["last_online_count"] or 0),
+                )
+                if play_val is None:
+                    return None
+
+                cur_play = max(0, int(row["play_count"] or 0))
+                p7d_view, _ = _resolve_video_play_count_7d_view(
+                    pubdate=v_pub,
+                    play_count=cur_play,
+                    stored_play_7d=row["play_count_7d"],
+                    stored_play_7d_ts=int(row["play_count_7d_ts"] or 0),
+                    stored_locked=int(row["play_count_7d_locked"] or 0),
+                    now_ts=now_epoch,
+                )
+                final_play = max(cur_play, int(p7d_view)) if p7d_view is not None else cur_play
+                like_cnt = max(0, int(row["like_count"] or 0))
+                coin_cnt = max(0, int(row["coin_count"] or 0))
+                reply_cnt = max(0, int(row["reply_count"] or 0))
+                like_rate = round(like_cnt * 100.0 / cur_play, 2) if cur_play > 0 else 0.0
+
+                return {
+                    "bvid": v_bvid,
+                    "title": str(row["title"] or v_bvid),
+                    "pubdate": v_pub,
+                    "duration": max(0, int(row["duration"] or 0)),
+                    "age_hours": round(v_age_h, 1),
+                    "checkpoint_play": play_val,
+                    "checkpoint_max_online": max_onl,
+                    "checkpoint_actual_hours": resolved_hours if reached else round(v_age_h, 1),
+                    "final_play": final_play,
+                    "play_count_7d": p7d_view,
+                    "like_count": like_cnt,
+                    "coin_count": coin_cnt,
+                    "reply_count": reply_cnt,
+                    "like_rate": like_rate,
+                    "tier": "target" if is_target else "low",
+                    "is_target": is_target,
+                    "reached_checkpoint": reached,
+                }
+
+            target_has_birth = bool(
+                target_pub > 0
+                and (birth_cutoff_ts == 0 or target_pub >= birth_cutoff_ts)
+            )
+            target_entry = (
+                _build_entry(target_row, is_target=True)
+                if target_has_birth
+                else None
+            )
+
+            peer_rows = conn.execute(
+                """
+                SELECT bvid, uid, title, pubdate, duration, play_count,
+                       play_count_7d, play_count_7d_ts, play_count_7d_locked,
+                       like_count, coin_count, reply_count, last_online_count
+                FROM videos
+                WHERE uid = ?
+                  AND bvid != ?
+                  AND pubdate >= ?
+                ORDER BY pubdate DESC
+                LIMIT ?
+                """,
+                (uid, bvid, birth_cutoff_ts, max(10, int(max_peers) * 2)),
+            ).fetchall()
+
+            peers: list[dict[str, Any]] = []
+            for row in peer_rows:
+                entry = _build_entry(row, is_target=False)
+                if entry is not None:
+                    peers.append(entry)
+                    if len(peers) >= max_peers:
+                        break
+
+        # Adaptive tier thresholds based on mature peers (or all peers if few mature ones)
+        mature_plays = sorted(p["final_play"] for p in peers if p["age_hours"] >= 48.0)
+        ref_plays = mature_plays if len(mature_plays) >= 4 else sorted(p["final_play"] for p in peers)
+
+        if ref_plays:
+            n_ref = len(ref_plays)
+            p75 = ref_plays[min(n_ref - 1, int(round((n_ref - 1) * 0.75)))]
+            p35 = ref_plays[min(n_ref - 1, int(round((n_ref - 1) * 0.35)))]
+            hit_play = self._nice_play_threshold(p75, floor_val=5000)
+            mid_play = self._nice_play_threshold(p35, floor_val=2000)
+            if mid_play >= hit_play:
+                mid_play = max(1000, self._nice_play_threshold(hit_play * 0.4, floor_val=1000))
+                if mid_play >= hit_play:
+                    mid_play = max(1000, hit_play // 2)
+        else:
+            hit_play = 50000
+            mid_play = 15000
+
+        hit_count = 0
+        mid_count = 0
+        low_count = 0
+        hit_peers: list[dict[str, Any]] = []
+        for p in peers:
+            if p["final_play"] >= hit_play:
+                p["tier"] = "hit"
+                hit_count += 1
+                hit_peers.append(p)
+            elif p["final_play"] >= mid_play:
+                p["tier"] = "mid"
+                mid_count += 1
+            else:
+                p["tier"] = "low"
+                low_count += 1
+
+        hit_zone_min_play: Optional[int] = None
+        hit_zone_min_online: Optional[int] = None
+        if len(hit_peers) >= 2:
+            hp_plays = sorted(p["checkpoint_play"] for p in hit_peers)
+            hp_onls = sorted(p["checkpoint_max_online"] for p in hit_peers)
+            # If >= 6 hits, trim the single lowest outlier to keep threshold box crisp
+            idx = 1 if len(hit_peers) >= 6 else 0
+            hit_zone_min_play = hp_plays[idx]
+            hit_zone_min_online = hp_onls[idx]
+
+        play_percentile: Optional[float] = None
+        online_percentile: Optional[float] = None
+        if target_entry is not None and peers:
+            le_play = sum(1 for p in peers if p["checkpoint_play"] <= target_entry["checkpoint_play"])
+            le_onl = sum(1 for p in peers if p["checkpoint_max_online"] <= target_entry["checkpoint_max_online"])
+            play_percentile = round(le_play * 100.0 / len(peers), 1)
+            online_percentile = round(le_onl * 100.0 / len(peers), 1)
+
+        return {
+            "bvid": bvid,
+            "uid": uid,
+            "account_name": account_name,
+            "hours": resolved_hours,
+            "mode": mode,
+            "target_age_hours": round(target_age_hours, 1),
+            "target_has_birth_tracking": target_has_birth and target_entry is not None,
+            "target_reached_checkpoint": bool(target_entry and target_entry["reached_checkpoint"]),
+            "monitoring_started_ts": monitoring_started_ts,
+            "thresholds": {
+                "hit_play": hit_play,
+                "mid_play": mid_play,
+                "hit_zone_min_play": hit_zone_min_play,
+                "hit_zone_min_online": hit_zone_min_online,
+            },
+            "target": target_entry,
+            "peers": peers,
+            "peer_count": len(peers),
+            "summary": {
+                "hit_count": hit_count,
+                "mid_count": mid_count,
+                "low_count": low_count,
+                "play_percentile": play_percentile,
+                "online_percentile": online_percentile,
+            },
+        }
+
     def prune_old_snapshots(self, retention_days: Optional[int] = None) -> dict[str, int]:
         """Delete account and pulse snapshots older than retention_days while keeping newest 2 account snapshots per UID."""
         with self.connection() as conn:

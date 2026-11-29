@@ -1686,3 +1686,491 @@ export function renderSparkWave(container, values, options = {}) {
     }
   }
 }
+
+/**
+ * Formats compact play counts for scatter axes & callout labels (e.g. 3.1k, 28.4万).
+ * @param {number} value
+ * @returns {string}
+ */
+function formatCompactCount(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '0';
+  if (n >= 10000) {
+    const w = n / 10000;
+    return `${w >= 100 ? Math.round(w) : Number(w.toFixed(1))}万`;
+  }
+  if (n >= 1000) {
+    const k = n / 1000;
+    return `${k >= 10 ? Math.round(k) : Number(k.toFixed(1))}k`;
+  }
+  return String(Math.round(n));
+}
+
+/**
+ * Computes clean "nice" axis maximum and ticks starting at 0.
+ * @param {number} maxRaw
+ * @param {number} targetTicks
+ * @returns {{ max: number, ticks: number[] }}
+ */
+function buildNiceAxis(maxRaw, targetTicks = 5) {
+  const safeMax = Math.max(1, Number(maxRaw) || 1);
+  const rawStep = safeMax / Math.max(2, targetTicks);
+  const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const norm = rawStep / mag;
+  let stepMult = 1;
+  if (norm <= 1) stepMult = 1;
+  else if (norm <= 2) stepMult = 2;
+  else if (norm <= 2.5) stepMult = 2.5;
+  else if (norm <= 5) stepMult = 5;
+  else stepMult = 10;
+  const step = stepMult * mag;
+  const max = Math.ceil((safeMax * 1.08) / step) * step;
+  const ticks = [];
+  for (let v = 0; v <= max + step * 0.001; v += step) {
+    ticks.push(Math.round(v));
+  }
+  return { max, ticks };
+}
+
+/**
+ * Truncates long titles cleanly for SVG callout annotations.
+ * @param {string} title
+ * @param {number} maxChars
+ * @returns {string}
+ */
+function truncateCalloutTitle(title, maxChars = 10) {
+  const s = String(title || '').trim();
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Formats unix seconds pubdate as MM-DD HH:mm.
+ * @param {number} pubdateSec
+ * @returns {string}
+ */
+function formatPubdateShort(pubdateSec) {
+  const ts = Number(pubdateSec || 0);
+  if (!Number.isFinite(ts) || ts <= 0) return '--';
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return '--';
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/**
+ * Formats seconds duration as m:ss.
+ * @param {number} sec
+ * @returns {string}
+ */
+function formatDurationShort(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${pad2(r)}`;
+}
+
+/** @type {WeakMap<HTMLElement, { ro: ResizeObserver | null }>} */
+const benchmarkRegistry = new WeakMap();
+
+/**
+ * Disconnects any active ResizeObserver on a launch-benchmark container.
+ * @param {HTMLElement | null} container
+ */
+export function clearLaunchBenchmarkChart(container) {
+  if (!container) return;
+  const existing = benchmarkRegistry.get(container);
+  if (existing?.ro) {
+    existing.ro.disconnect();
+  }
+  benchmarkRegistry.delete(container);
+}
+
+/**
+ * Renders the interactive "Same-Age Launch Benchmark" scatter plot inside the video modal.
+ * Zero external dependencies, crisp SVG, responsive ResizeObserver, hover HUD & peer click navigation.
+ *
+ * @param {HTMLElement} container
+ * @param {object} payload
+ * @param {{ onSelectVideo?: (bvid: string, title: string) => void }} [options]
+ */
+export function renderLaunchBenchmarkChart(container, payload, options = {}) {
+  if (!container) return;
+  clearLaunchBenchmarkChart(container);
+
+  const peers = Array.isArray(payload?.peers) ? payload.peers : [];
+  const target = payload?.target || null;
+  const allPoints = target ? [...peers, target] : [...peers];
+
+  if (allPoints.length === 0) {
+    container.innerHTML =
+      '<div class="chart-empty mono">该账号暂无可对标的新稿起量追踪样本（需发布后持续采集）</div>';
+    return;
+  }
+
+  const hoursLabel = `${Number(payload?.hours ?? 8)}h`;
+  const thresholds = payload?.thresholds || {};
+  const hitZoneMinPlay =
+    thresholds.hit_zone_min_play != null ? Number(thresholds.hit_zone_min_play) : null;
+  const hitZoneMinOnline =
+    thresholds.hit_zone_min_online != null ? Number(thresholds.hit_zone_min_online) : null;
+  const onSelectVideo = typeof options.onSelectVideo === 'function' ? options.onSelectVideo : null;
+
+  const tierColors = {
+    target: 'var(--sig-pink)',
+    hit: 'var(--sig-emerald)',
+    mid: 'var(--sig-amber)',
+    low: 'var(--text-muted)',
+  };
+
+  const draw = () => {
+    const rect = container.getBoundingClientRect();
+    const W = Math.max(320, Math.round(rect.width || 680));
+    const H = W < 480 ? 250 : 284;
+    const pad = { l: 48, r: 22, t: 20, b: 38 };
+    const cw = Math.max(120, W - pad.l - pad.r);
+    const ch = Math.max(100, H - pad.t - pad.b);
+
+    let maxPlayRaw = 1000;
+    let maxOnlRaw = 10;
+    for (const p of allPoints) {
+      if (Number(p.checkpoint_play || 0) > maxPlayRaw) maxPlayRaw = Number(p.checkpoint_play);
+      if (Number(p.checkpoint_max_online || 0) > maxOnlRaw) {
+        maxOnlRaw = Number(p.checkpoint_max_online);
+      }
+    }
+
+    const xAxis = buildNiceAxis(maxPlayRaw, W < 500 ? 4 : 6);
+    const yAxis = buildNiceAxis(maxOnlRaw, 4);
+    const mapX = (v) => pad.l + (Math.max(0, Number(v || 0)) / xAxis.max) * cw;
+    const mapY = (v) => pad.t + ch - (Math.max(0, Number(v || 0)) / yAxis.max) * ch;
+
+    const plotted = allPoints.map((p, idx) => ({
+      ...p,
+      _idx: idx,
+      _cx: mapX(p.checkpoint_play),
+      _cy: mapY(p.checkpoint_max_online),
+    }));
+
+    // Build SVG layers
+    let gridMarkup = '';
+    for (const xv of xAxis.ticks) {
+      const xx = mapX(xv);
+      gridMarkup += `<line x1="${f2(xx)}" y1="${pad.t}" x2="${f2(xx)}" y2="${H - pad.b}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
+      gridMarkup += `<text x="${f2(xx)}" y="${H - pad.b + 15}" text-anchor="middle" class="bench-axis-text">${xv === 0 ? '0' : escapeText(formatCompactCount(xv))}</text>`;
+    }
+    for (const yv of yAxis.ticks) {
+      const yy = mapY(yv);
+      gridMarkup += `<line x1="${pad.l}" y1="${f2(yy)}" x2="${W - pad.r}" y2="${f2(yy)}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
+      gridMarkup += `<text x="${pad.l - 7}" y="${f2(yy + 3.5)}" text-anchor="end" class="bench-axis-text">${yv}</text>`;
+    }
+
+    // Axis titles
+    gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 5}" text-anchor="middle" class="bench-axis-title">发布后 ${escapeText(hoursLabel)} 播放量</text>`;
+    gridMarkup += `<text x="13" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 13 ${f2(pad.t + ch / 2)})" class="bench-axis-title">${escapeText(hoursLabel)} 内最高在线</text>`;
+
+    // Hit threshold zone box
+    let zoneMarkup = '';
+    if (
+      hitZoneMinPlay != null &&
+      hitZoneMinOnline != null &&
+      hitZoneMinPlay < xAxis.max &&
+      hitZoneMinOnline < yAxis.max
+    ) {
+      const zx = mapX(hitZoneMinPlay);
+      const zy = pad.t;
+      const zw = Math.max(12, W - pad.r - zx);
+      const zh = Math.max(12, mapY(hitZoneMinOnline) - pad.t);
+      const zoneText =
+        zw > 170
+          ? `历史爆款 ${hoursLabel} 门槛区（≥${formatCompactCount(hitZoneMinPlay)} 播 & ≥${hitZoneMinOnline} 在线）`
+          : `爆款门槛 ≥${formatCompactCount(hitZoneMinPlay)} / ${hitZoneMinOnline}在线`;
+      zoneMarkup = `
+        <rect x="${f2(zx)}" y="${f2(zy)}" width="${f2(zw)}" height="${f2(zh)}"
+              fill="var(--sig-emerald)" fill-opacity="0.06"
+              stroke="var(--sig-emerald)" stroke-opacity="0.34" stroke-width="1" stroke-dasharray="4 3" />
+        <text x="${f2(zx + 8)}" y="${f2(zy + 15)}" text-anchor="start" class="bench-zone-text">${escapeText(zoneText)}</text>
+      `;
+    }
+
+    // Choose up to 4 representative callouts (target + top hit + closest peer + 2nd hit) with simple collision avoidance
+    const calloutItems = [];
+    const targetPlotted = plotted.find((p) => p.is_target);
+    if (targetPlotted) {
+      const targetTag = targetPlotted.reached_checkpoint
+        ? `当前视频 · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`
+        : `当前(${targetPlotted.age_hours}h) · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`;
+      calloutItems.push({ pt: targetPlotted, text: targetTag, isTarget: true });
+    }
+
+    const peerPlotted = plotted.filter((p) => !p.is_target);
+    const hitsSorted = peerPlotted
+      .filter((p) => p.tier === 'hit')
+      .sort((a, b) => Number(b.final_play || 0) - Number(a.final_play || 0));
+    const addedBvids = new Set(targetPlotted ? [targetPlotted.bvid] : []);
+
+    for (const hPt of hitsSorted.slice(0, 2)) {
+      if (!addedBvids.has(hPt.bvid)) {
+        addedBvids.add(hPt.bvid);
+        calloutItems.push({
+          pt: hPt,
+          text: `${truncateCalloutTitle(hPt.title, 8)} ${formatCompactCount(hPt.final_play)}`,
+          isTarget: false,
+        });
+      }
+    }
+
+    if (targetPlotted && peerPlotted.length > 0 && W >= 480) {
+      let nearest = null;
+      let bestDist = Infinity;
+      for (const p of peerPlotted) {
+        if (addedBvids.has(p.bvid)) continue;
+        const dx = (p._cx - targetPlotted._cx) / cw;
+        const dy = (p._cy - targetPlotted._cy) / ch;
+        const dist = Math.hypot(dx, dy);
+        if (dist < bestDist) {
+          bestDist = dist;
+          nearest = p;
+        }
+      }
+      if (nearest && bestDist < 0.25) {
+        addedBvids.add(nearest.bvid);
+        calloutItems.push({
+          pt: nearest,
+          text: `相似: ${truncateCalloutTitle(nearest.title, 7)} (${formatCompactCount(nearest.final_play)})`,
+          isTarget: false,
+        });
+      }
+    }
+
+    // Place labels with greedy candidate offsets & bounding-box collision check
+    const placedBoxes = [];
+    // Reserve space for dots so labels don't sit on top of dots
+    for (const p of plotted) {
+      placedBoxes.push({ x1: p._cx - 7, y1: p._cy - 7, x2: p._cx + 7, y2: p._cy + 7 });
+    }
+    if (hitZoneMinPlay != null && hitZoneMinOnline != null) {
+      const zx = mapX(hitZoneMinPlay);
+      placedBoxes.push({ x1: zx, y1: pad.t, x2: Math.min(W - pad.r, zx + 260), y2: pad.t + 22 });
+    }
+
+    const overlaps = (box) => {
+      if (box.x1 < pad.l + 2 || box.x2 > W - pad.r - 2 || box.y1 < pad.t + 2 || box.y2 > H - pad.b - 2) {
+        return true;
+      }
+      for (const b of placedBoxes) {
+        if (box.x1 < b.x2 && box.x2 > b.x1 && box.y1 < b.y2 && box.y2 > b.y1) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    let calloutsMarkup = '';
+    const candidateOffsets = [
+      [14, -4, 'start'],
+      [-14, -4, 'end'],
+      [14, 16, 'start'],
+      [-14, 16, 'end'],
+      [34, -18, 'start'],
+      [-34, -18, 'end'],
+      [64, 4, 'start'],
+      [-64, 4, 'end'],
+      [24, -36, 'start'],
+      [80, -10, 'start'],
+      [80, 16, 'start'],
+    ];
+
+    for (const item of calloutItems) {
+      const estW = Math.min(220, item.text.length * 7.8 + 14);
+      const estH = 16;
+      let chosen = null;
+      for (const [dx, dy, anchor] of candidateOffsets) {
+        const tx = item.pt._cx + dx;
+        const ty = item.pt._cy + dy;
+        const x1 = anchor === 'start' ? tx : tx - estW;
+        const box = { x1, y1: ty - 11, x2: x1 + estW, y2: ty + estH - 11 };
+        if (!overlaps(box)) {
+          chosen = { tx, ty, anchor, box };
+          break;
+        }
+      }
+      // Always place target callout even if tight, clamping inside plot bounds
+      if (!chosen && item.isTarget) {
+        const anchor = item.pt._cx > pad.l + cw * 0.58 ? 'end' : 'start';
+        const tx = Math.max(
+          pad.l + (anchor === 'end' ? estW + 6 : 8),
+          Math.min(W - pad.r - (anchor === 'start' ? estW + 6 : 8), item.pt._cx + (anchor === 'start' ? 16 : -16))
+        );
+        const ty = Math.max(pad.t + 16, Math.min(H - pad.b - 8, item.pt._cy - 12));
+        const x1 = anchor === 'start' ? tx : tx - estW;
+        chosen = { tx, ty, anchor, box: { x1, y1: ty - 11, x2: x1 + estW, y2: ty + 5 } };
+      }
+      if (!chosen) continue;
+      placedBoxes.push(chosen.box);
+      const lineDist = Math.hypot(chosen.tx - item.pt._cx, chosen.ty - item.pt._cy);
+      if (lineDist > 16) {
+        const lx2 = chosen.anchor === 'start' ? chosen.tx - 3 : chosen.tx + 3;
+        calloutsMarkup += `<line x1="${f2(item.pt._cx)}" y1="${f2(item.pt._cy)}" x2="${f2(lx2)}" y2="${f2(chosen.ty - 3)}" stroke="${item.isTarget ? 'var(--sig-pink)' : 'var(--text-muted)'}" stroke-width="${item.isTarget ? '1.3' : '1'}" stroke-dasharray="${item.isTarget ? 'none' : '2 2'}" opacity="${item.isTarget ? '0.9' : '0.65'}" />`;
+      }
+      calloutsMarkup += `<text x="${f2(chosen.tx)}" y="${f2(chosen.ty)}" text-anchor="${chosen.anchor}" class="${item.isTarget ? 'bench-callout-target' : 'bench-callout-peer'}">${escapeText(item.text)}</text>`;
+    }
+
+    // Points markup (peers first, target on top)
+    let dotsMarkup = '';
+    for (const p of plotted) {
+      const col = tierColors[p.tier] || tierColors.low;
+      const r = p.is_target ? 6.2 : p.tier === 'hit' ? 5.2 : 4.2;
+      if (p.is_target) {
+        dotsMarkup += `
+          <g class="bench-dot-group is-target" data-idx="${p._idx}">
+            <circle class="bench-target-halo" cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="13" fill="${col}" fill-opacity="0.2" />
+            <circle class="bench-dot" cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="${r}" fill="${col}" stroke="var(--bg-surface)" stroke-width="2" />
+          </g>
+        `;
+      } else {
+        const opacity = p.tier === 'low' ? '0.68' : '0.92';
+        dotsMarkup += `
+          <g class="bench-dot-group is-peer" data-idx="${p._idx}" role="button" tabindex="-1">
+            <circle class="bench-dot" cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="${r}" fill="${col}" fill-opacity="${opacity}" />
+          </g>
+        `;
+      }
+    }
+
+    container.innerHTML = `
+      <div class="bench-canvas-wrap">
+        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="同龄起量位置对标散点图">
+          <g class="bench-grid-layer">${gridMarkup}</g>
+          <g class="bench-zone-layer">${zoneMarkup}</g>
+          <g class="bench-crosshair-layer" style="display:none">
+            <line class="bench-guide-x" x1="${pad.l}" y1="0" x2="${W - pad.r}" y2="0" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="2 2" />
+            <line class="bench-guide-y" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="2 2" />
+            <circle class="bench-focus-ring" cx="0" cy="0" r="9.5" fill="none" stroke="var(--sig-cyan)" stroke-width="1.6" />
+          </g>
+          <g class="bench-callouts-layer">${calloutsMarkup}</g>
+          <g class="bench-dots-layer">${dotsMarkup}</g>
+        </svg>
+        <div class="bench-hud hidden" aria-hidden="true"></div>
+      </div>
+    `;
+
+    const wrap = container.querySelector('.bench-canvas-wrap');
+    const svg = container.querySelector('svg.bench-svg');
+    const crosshairLayer = container.querySelector('.bench-crosshair-layer');
+    const guideX = container.querySelector('.bench-guide-x');
+    const guideY = container.querySelector('.bench-guide-y');
+    const focusRing = container.querySelector('.bench-focus-ring');
+    const hud = container.querySelector('.bench-hud');
+    if (!wrap || !svg || !hud) return;
+
+    let activePoint = null;
+
+    const findNearest = (clientX, clientY) => {
+      const sRect = svg.getBoundingClientRect();
+      const px = ((clientX - sRect.left) / Math.max(1, sRect.width)) * W;
+      const py = ((clientY - sRect.top) / Math.max(1, sRect.height)) * H;
+      let best = null;
+      let bestD = 26;
+      for (const p of plotted) {
+        const d = Math.hypot(p._cx - px, p._cy - py);
+        if (d < bestD) {
+          bestD = d;
+          best = p;
+        }
+      }
+      return best;
+    };
+
+    const showHud = (pt) => {
+      activePoint = pt;
+      if (crosshairLayer && guideX && guideY && focusRing) {
+        crosshairLayer.style.display = '';
+        guideX.setAttribute('y1', f2(pt._cy));
+        guideX.setAttribute('y2', f2(pt._cy));
+        guideY.setAttribute('x1', f2(pt._cx));
+        guideY.setAttribute('x2', f2(pt._cx));
+        focusRing.setAttribute('cx', f2(pt._cx));
+        focusRing.setAttribute('cy', f2(pt._cy));
+        focusRing.setAttribute('stroke', tierColors[pt.tier] || 'var(--sig-cyan)');
+      }
+
+      const tierLabelMap = {
+        target: pt.reached_checkpoint ? '当前视频' : `当前视频（仅 ${pt.age_hours}h）`,
+        hit: '爆款档',
+        mid: '中热档',
+        low: '平淡档',
+      };
+      const cpLabel = pt.reached_checkpoint ? `${hoursLabel}` : `${pt.checkpoint_actual_hours}h`;
+      const finalLabel = pt.play_count_7d != null && pt.age_hours >= 168 ? '7日播放' : '累计播放';
+
+      hud.innerHTML = `
+        <div class="bench-hud-head">
+          <span class="bench-hud-badge is-${escapeText(pt.tier)} mono">${escapeText(tierLabelMap[pt.tier] || '')}</span>
+          <span class="bench-hud-meta mono">${escapeText(formatPubdateShort(pt.pubdate))} · ${escapeText(formatDurationShort(pt.duration))}</span>
+        </div>
+        <div class="bench-hud-title">${escapeText(pt.title)}</div>
+        <div class="bench-hud-grid mono">
+          <span>${escapeText(cpLabel)} 播放</span><strong>${Number(pt.checkpoint_play || 0).toLocaleString('zh-CN')}</strong>
+          <span>${escapeText(cpLabel)} 最高在线</span><strong>${Number(pt.checkpoint_max_online || 0).toLocaleString('zh-CN')}</strong>
+          <span>${escapeText(finalLabel)}</span><strong>${Number(pt.final_play || 0).toLocaleString('zh-CN')}</strong>
+          <span>点赞率</span><strong>${Number(pt.like_rate || 0).toFixed(1)}%</strong>
+        </div>
+        ${!pt.is_target && onSelectVideo ? '<div class="bench-hud-hint mono">点击切换到该视频趋势 ↗</div>' : ''}
+      `;
+      hud.classList.remove('hidden');
+
+      const sRect = svg.getBoundingClientRect();
+      const scaleX = sRect.width / W;
+      const scaleY = sRect.height / H;
+      const dotX = pt._cx * scaleX;
+      const dotY = pt._cy * scaleY;
+      const hudW = hud.offsetWidth || 228;
+      const hudH = hud.offsetHeight || 130;
+      const left =
+        dotX + 14 + hudW <= sRect.width - 6
+          ? dotX + 14
+          : Math.max(6, dotX - hudW - 14);
+      const top = Math.max(6, Math.min(sRect.height - hudH - 6, dotY - hudH * 0.45));
+      hud.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+      svg.style.cursor = !pt.is_target && onSelectVideo ? 'pointer' : 'crosshair';
+    };
+
+    const hideHud = () => {
+      activePoint = null;
+      if (crosshairLayer) crosshairLayer.style.display = 'none';
+      hud.classList.add('hidden');
+      svg.style.cursor = 'default';
+    };
+
+    svg.addEventListener('pointermove', (ev) => {
+      const nearest = findNearest(ev.clientX, ev.clientY);
+      if (nearest) {
+        showHud(nearest);
+      } else {
+        hideHud();
+      }
+    });
+    svg.addEventListener('pointerleave', hideHud);
+    svg.addEventListener('click', (ev) => {
+      const clicked = findNearest(ev.clientX, ev.clientY) || activePoint;
+      if (clicked && !clicked.is_target && onSelectVideo) {
+        onSelectVideo(clicked.bvid, clicked.title);
+      }
+    });
+  };
+
+  draw();
+
+  if (typeof ResizeObserver === 'function') {
+    let lastW = Math.round(container.getBoundingClientRect().width || 0);
+    const ro = new ResizeObserver(() => {
+      const nextW = Math.round(container.getBoundingClientRect().width || 0);
+      if (nextW > 0 && Math.abs(nextW - lastW) >= 8) {
+        lastW = nextW;
+        draw();
+      }
+    });
+    ro.observe(container);
+    benchmarkRegistry.set(container, { ro });
+  }
+}
