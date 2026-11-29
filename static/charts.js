@@ -1897,8 +1897,8 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     const targetPlotted = plotted.find((p) => p.is_target);
     if (targetPlotted) {
       const targetTag = targetPlotted.reached_checkpoint
-        ? `当前视频 · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`
-        : `当前(${targetPlotted.age_hours}h) · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`;
+        ? `★ 当前稿件 · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`
+        : `★ 当前(${targetPlotted.age_hours}h) · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`;
       calloutItems.push({ pt: targetPlotted, text: targetTag, isTarget: true });
     }
 
@@ -2009,22 +2009,43 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       placedBoxes.push(chosen.box);
       const lineDist = Math.hypot(chosen.tx - item.pt._cx, chosen.ty - item.pt._cy);
       if (lineDist > 16) {
-        const lx2 = chosen.anchor === 'start' ? chosen.tx - 3 : chosen.tx + 3;
-        calloutsMarkup += `<line x1="${f2(item.pt._cx)}" y1="${f2(item.pt._cy)}" x2="${f2(lx2)}" y2="${f2(chosen.ty - 3)}" stroke="${item.isTarget ? 'var(--sig-pink)' : 'var(--text-muted)'}" stroke-width="${item.isTarget ? '1.3' : '1'}" stroke-dasharray="${item.isTarget ? 'none' : '2 2'}" opacity="${item.isTarget ? '0.9' : '0.65'}" />`;
+        const lx2 = chosen.anchor === 'start' ? chosen.tx - 4 : chosen.tx + 4;
+        calloutsMarkup += `<line x1="${f2(item.pt._cx)}" y1="${f2(item.pt._cy)}" x2="${f2(lx2)}" y2="${f2(chosen.ty - 3)}" stroke="${item.isTarget ? 'var(--sig-pink)' : 'var(--text-muted)'}" stroke-width="${item.isTarget ? '1.5' : '1'}" stroke-dasharray="${item.isTarget ? 'none' : '2 2'}" opacity="${item.isTarget ? '0.95' : '0.65'}" />`;
       }
-      calloutsMarkup += `<text x="${f2(chosen.tx)}" y="${f2(chosen.ty)}" text-anchor="${chosen.anchor}" class="${item.isTarget ? 'bench-callout-target' : 'bench-callout-peer'}">${escapeText(item.text)}</text>`;
+      if (item.isTarget) {
+        const pillPadX = 6;
+        const pillW = Math.min(240, item.text.length * 7.4 + pillPadX * 2 + 8);
+        const pillH = 20;
+        const rx = chosen.anchor === 'start' ? chosen.tx - 2 : chosen.tx - pillW + 2;
+        const ry = chosen.ty - 14;
+        calloutsMarkup += `
+          <g class="bench-target-pill">
+            <rect x="${f2(rx)}" y="${f2(ry)}" width="${f2(pillW)}" height="${pillH}" fill="var(--bg-elevated)" stroke="var(--sig-pink)" stroke-width="1.2" />
+            <text x="${f2(chosen.anchor === 'start' ? rx + pillPadX : rx + pillW - pillPadX)}" y="${f2(chosen.ty)}" text-anchor="${chosen.anchor}" class="bench-callout-target">${escapeText(item.text)}</text>
+          </g>
+        `;
+      } else {
+        calloutsMarkup += `<text x="${f2(chosen.tx)}" y="${f2(chosen.ty)}" text-anchor="${chosen.anchor}" class="bench-callout-peer">${escapeText(item.text)}</text>`;
+      }
     }
 
-    // Points markup (peers first, target on top)
+    // Points markup (peers first, target reticle on top)
     let dotsMarkup = '';
     for (const p of plotted) {
       const col = tierColors[p.tier] || tierColors.low;
-      const r = p.is_target ? 6.2 : p.tier === 'hit' ? 5.2 : 4.2;
+      const r = p.is_target ? 6.5 : p.tier === 'hit' ? 5.2 : 4.2;
       if (p.is_target) {
+        const cx = p._cx;
+        const cy = p._cy;
         dotsMarkup += `
+          <g class="bench-target-ref-lines" pointer-events="none">
+            <line x1="${pad.l}" y1="${f2(cy)}" x2="${f2(cx)}" y2="${f2(cy)}" stroke="${col}" stroke-opacity="0.35" stroke-width="1" stroke-dasharray="3 3" />
+            <line x1="${f2(cx)}" y1="${f2(cy)}" x2="${f2(cx)}" y2="${H - pad.b}" stroke="${col}" stroke-opacity="0.35" stroke-width="1" stroke-dasharray="3 3" />
+          </g>
           <g class="bench-dot-group is-target" data-idx="${p._idx}">
-            <circle class="bench-target-halo" cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="13" fill="${col}" fill-opacity="0.2" />
-            <circle class="bench-dot" cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="${r}" fill="${col}" stroke="var(--bg-surface)" stroke-width="2" />
+            <circle class="bench-target-halo" cx="${f2(cx)}" cy="${f2(cy)}" r="15" fill="${col}" fill-opacity="0.22" />
+            <circle cx="${f2(cx)}" cy="${f2(cy)}" r="10.5" fill="none" stroke="${col}" stroke-width="1.4" stroke-dasharray="3 2" />
+            <polygon points="${f2(cx)},${f2(cy - r - 1.2)} ${f2(cx + r + 1.2)},${f2(cy)} ${f2(cx)},${f2(cy + r + 1.2)} ${f2(cx - r - 1.2)},${f2(cy)}" fill="${col}" stroke="var(--bg-surface)" stroke-width="1.8" />
           </g>
         `;
       } else {

@@ -2730,7 +2730,24 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
 
 .bench-dot-swatch.is-target {
   background: var(--sig-pink);
+  border-radius: 0;
+  transform: rotate(45deg);
   box-shadow: 0 0 0 3px var(--sig-pink-dim);
+}
+
+.bench-legend-item.is-target-legend {
+  color: var(--sig-pink);
+  font-weight: 600;
+}
+
+.bench-legend-notice {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--sig-amber);
+  background: var(--sig-amber-dim);
+  border: 1px solid var(--sig-amber);
 }
 
 .bench-dot-swatch.is-hit {

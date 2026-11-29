@@ -3722,6 +3722,7 @@ class Database:
             "hours": resolved_hours,
             "mode": mode,
             "peer_days": resolved_peer_days,
+            "target_pubdate": target_pub,
             "target_age_hours": round(target_age_hours, 1),
             "target_has_birth_tracking": target_has_birth and target_entry is not None,
             "target_reached_checkpoint": bool(target_entry and target_entry["reached_checkpoint"]),

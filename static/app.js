@@ -9,7 +9,7 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261129a";
+} from "./charts.js?v=20261129c";
 import {
   animateNumber,
   runViewTransition,
@@ -3923,6 +3923,16 @@ function syncModalBenchmarkControls(payload = null) {
   }
 }
 
+function formatBenchShortDate(tsSec) {
+  const ts = Number(tsSec || 0);
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${m}-${day}`;
+}
+
 function renderModalBenchmarkLegend(payload) {
   const legendEl = document.getElementById("modalBenchmarkLegend");
   if (!legendEl) return;
@@ -3939,10 +3949,20 @@ function renderModalBenchmarkLegend(payload) {
   const items = [];
   if (payload.target) {
     const tTag = payload.target.reached_checkpoint
-      ? `当前视频 (${payload.target.age_hours}h)`
-      : `当前视频 (仅 ${payload.target.age_hours}h)`;
+      ? `★ 当前稿件 (${payload.target.age_hours}h)`
+      : `★ 当前稿件 (仅 ${payload.target.age_hours}h)`;
     items.push(
-      `<span class="bench-legend-item"><span class="bench-dot-swatch is-target"></span><span>${escapeHtml(tTag)}</span></span>`
+      `<span class="bench-legend-item is-target-legend"><span class="bench-dot-swatch is-target"></span><span>${escapeHtml(tTag)}</span></span>`
+    );
+  } else {
+    const pubDate = formatBenchShortDate(payload.target_pubdate);
+    const monDate = formatBenchShortDate(payload.monitoring_started_ts);
+    const reason =
+      pubDate && monDate
+        ? `当前稿件未落点：发布于 ${pubDate}，早于监控起点 ${monDate}，无早期起量快照`
+        : "当前稿件未落点：早于本号监控起点，无发布初期起量快照";
+    items.push(
+      `<span class="bench-legend-notice mono">${escapeHtml(reason)}</span>`
     );
   }
   items.push(
