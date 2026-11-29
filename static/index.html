@@ -506,20 +506,27 @@
           <div class="scope-plot modal-plot" id="modalVideoLikeDeltaChart"></div>
         </section>
 
-        <section class="modal-chart-pane modal-benchmark-pane pane-amber" id="modalBenchmarkPane" aria-label="6/12/24/48/72小时起量散点对比图">
+        <section class="modal-chart-pane modal-benchmark-pane pane-amber" id="modalBenchmarkPane" aria-label="同龄起量位置对标散点图">
           <header class="modal-chart-head modal-benchmark-head">
             <div class="modal-chart-title-wrap">
-              <span class="scope-kicker mono">同龄体检 · LAUNCH SCATTER</span>
+              <span class="scope-kicker mono">同龄体检 · LAUNCH BENCHMARK</span>
               <div class="modal-benchmark-heading-row">
-                <h3 class="modal-chart-heading" id="modalBenchmarkTitle">关键时刻播放量散点对比</h3>
+                <h3 class="modal-chart-heading" id="modalBenchmarkTitle">同龄起量位置对标</h3>
                 <span class="muted mono modal-benchmark-meta" id="modalBenchmarkMeta">--</span>
               </div>
             </div>
-            <span class="status-chip mono">6h · 12h · 24h · 48h · 72h</span>
+            <div class="bench-hours-group" id="modalBenchmarkHoursGroup" role="group" aria-label="起量观测时刻切换">
+              <button type="button" class="bench-hour-btn mono active" data-bench-mode="same_age" id="btnBenchSameAge" aria-pressed="true">同龄</button>
+              <button type="button" class="bench-hour-btn mono" data-bench-hours="6" aria-pressed="false">6h</button>
+              <button type="button" class="bench-hour-btn mono" data-bench-hours="12" aria-pressed="false">12h</button>
+              <button type="button" class="bench-hour-btn mono" data-bench-hours="24" aria-pressed="false">24h</button>
+              <button type="button" class="bench-hour-btn mono" data-bench-hours="48" aria-pressed="false">48h</button>
+              <button type="button" class="bench-hour-btn mono" data-bench-hours="72" aria-pressed="false">72h</button>
+            </div>
           </header>
           <div class="bench-legend-bar" id="modalBenchmarkLegend" aria-label="分档图例"></div>
           <div class="scope-plot modal-benchmark-plot" id="modalBenchmarkChart">
-            <div class="chart-empty mono">正在加载 6/12/24/48/72h 起量散点…</div>
+            <div class="chart-empty mono">正在计算同龄起量对标位置…</div>
           </div>
         </section>
       </div>
@@ -1117,6 +1124,6 @@
   <!-- HUD Toast Notifications Stack -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261129f"></script>
+  <script type="module" src="/static/app.js?v=20261129g"></script>
 </body>
 </html>
