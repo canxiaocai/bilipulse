@@ -3746,95 +3746,124 @@ class Database:
         }
 
     @staticmethod
-    def _stride_sample_real_series(
+    def _sample_fixed_checkpoints(
         points: list[tuple[int, Optional[int], int]],
         pubdate: int,
-        horizon_hours: int,
+        checkpoints: list[int],
         now_ts: int,
         *,
-        max_points: int = 16,
         current_play: Optional[int] = None,
         current_online: int = 0,
         include_live_tip: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Downsample real (ts, play, online) snapshots into authentic (hour, play, online) scatter points."""
-        horizon_sec = horizon_hours * 3600
-        cleaned: list[tuple[float, int, int]] = []
+    ) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
+        """Sample (hour, play, online) strictly at fixed checkpoints [6, 12, 24, 48, 72] plus optional live tip."""
+        play_pts: list[tuple[int, int]] = []
+        onl_pts: list[tuple[int, int]] = []
         running_play = 0
         for ts, play, onl in points:
-            if play is None:
+            if ts < pubdate - 300:
                 continue
-            dt = ts - pubdate
-            if dt < 0 or dt > horizon_sec + 900:
-                continue
-            val = max(running_play, max(0, int(play)))
-            running_play = val
-            h = round(min(float(horizon_hours), dt / 3600.0), 2)
-            cleaned.append((h, val, max(0, int(onl))))
+            onl_pts.append((ts, max(0, int(onl))))
+            if play is not None:
+                val = max(running_play, max(0, int(play)))
+                running_play = val
+                play_pts.append((ts, val))
 
-        if not cleaned:
-            age_h = max(0.0, (now_ts - pubdate) / 3600.0)
-            if include_live_tip and current_play is not None and 0.05 <= age_h <= horizon_hours:
-                return [
-                    {"hour": 0.0, "play": 0, "online": 0},
-                    {
-                        "hour": round(age_h, 2),
-                        "play": max(0, int(current_play)),
-                        "online": max(0, int(current_online or 0)),
-                    },
-                ]
-            return []
+        def _interp_play(target_ts: int, tol_sec: int) -> Optional[int]:
+            if not play_pts:
+                return None
+            lo, hi = 0, len(play_pts) - 1
+            pre_idx = -1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if play_pts[mid][0] <= target_ts:
+                    pre_idx = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            post_idx = pre_idx + 1 if pre_idx + 1 < len(play_pts) else -1
+            pre = play_pts[pre_idx] if pre_idx >= 0 else None
+            post = play_pts[post_idx] if post_idx >= 0 else None
+            pre_ok = pre is not None and (target_ts - pre[0]) <= tol_sec
+            post_ok = post is not None and (post[0] - target_ts) <= tol_sec
 
-        # Deduplicate points that are extremely close in time (< min_gap_h), keeping evenly distributed real samples
-        min_gap_h = max(0.15, horizon_hours / max(8, max_points * 1.4))
-        picked: list[tuple[float, int, int]] = [cleaned[0]]
-        for pt in cleaned[1:]:
-            if pt[0] - picked[-1][0] >= min_gap_h:
-                picked.append(pt)
-        if cleaned[-1][0] - picked[-1][0] > 0.05:
-            picked.append(cleaned[-1])
+            if pre_ok and post_ok:
+                assert pre is not None and post is not None
+                if pre[0] == post[0]:
+                    return max(pre[1], post[1])
+                ratio = (target_ts - pre[0]) / (post[0] - pre[0])
+                return int(round(pre[1] + max(0, post[1] - pre[1]) * ratio))
+            if pre_ok:
+                assert pre is not None
+                return pre[1]
+            if post_ok:
+                assert post is not None
+                return post[1]
+            return None
 
-        if len(picked) > max_points:
-            step = (len(picked) - 1) / (max_points - 1)
-            idxs = sorted({min(len(picked) - 1, int(round(i * step))) for i in range(max_points)})
-            picked = [picked[i] for i in idxs]
+        def _nearest_online(target_ts: int, tol_sec: int) -> Optional[int]:
+            if not onl_pts:
+                return None
+            lo, hi = 0, len(onl_pts) - 1
+            best_idx = -1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if onl_pts[mid][0] <= target_ts:
+                    best_idx = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            cands = []
+            if best_idx >= 0:
+                cands.append(onl_pts[best_idx])
+            if best_idx + 1 < len(onl_pts):
+                cands.append(onl_pts[best_idx + 1])
+            best = min(cands, key=lambda x: abs(x[0] - target_ts)) if cands else None
+            if best is not None and abs(best[0] - target_ts) <= tol_sec:
+                return best[1]
+            return None
 
-        result = [{"hour": p[0], "play": p[1], "online": p[2]} for p in picked]
+        sampled: list[dict[str, Any]] = []
+        for h in checkpoints:
+            target_ts = pubdate + h * 3600
+            if target_ts > now_ts + 900:
+                break
+            tol = 3600 if h <= 12 else (7200 if h <= 48 else 10800)
+            p_val = _interp_play(target_ts, tol)
+            if p_val is None and include_live_tip and current_play is not None and abs(now_ts - target_ts) <= tol:
+                p_val = max(0, int(current_play))
+            if p_val is not None:
+                o_val = _nearest_online(target_ts, tol)
+                sampled.append({"hour": int(h), "play": p_val, "online": o_val})
 
+        live_tip: Optional[dict[str, Any]] = None
         if include_live_tip and current_play is not None:
             age_h = max(0.0, (now_ts - pubdate) / 3600.0)
-            if 0.05 <= age_h <= horizon_hours:
-                tip_h = round(age_h, 2)
-                last_play = result[-1]["play"] if result else 0
-                if not result or abs(result[-1]["hour"] - tip_h) >= 0.1:
-                    result.append(
-                        {
-                            "hour": tip_h,
-                            "play": max(last_play, max(0, int(current_play))),
-                            "online": max(0, int(current_online or 0)),
-                        }
-                    )
-        return result
+            max_cp = checkpoints[-1] if checkpoints else 72
+            if 0.05 <= age_h < max_cp:
+                already_near_cp = any(abs(pt["hour"] - age_h) <= 0.35 for pt in sampled)
+                if not already_near_cp:
+                    last_p = sampled[-1]["play"] if sampled else 0
+                    live_tip = {
+                        "hour": round(age_h, 1),
+                        "play": max(last_p, max(0, int(current_play))),
+                        "online": max(0, int(current_online or 0)),
+                    }
+        return sampled, live_tip
 
     def get_video_launch_curve(
         self,
         bvid: str,
-        horizon_hours: int = 48,
-        max_peers: int = 48,
+        horizon_hours: int = 72,
+        max_peers: int = 60,
         peer_days: int = 90,
         now_ts: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
-        """Build a time-axis (0h..horizon_hours) real scatter distribution vs same-account peers."""
+        """Build fixed-checkpoint [6, 12, 24, 48, 72]h play scatter data vs recent-90-day peers."""
         now_epoch = int(now_ts if now_ts is not None else time.time())
         resolved_peer_days = max(0, int(peer_days))
-        if horizon_hours <= 24:
-            horizon = 24
-        elif horizon_hours <= 48:
-            horizon = 48
-        elif horizon_hours <= 72:
-            horizon = 72
-        else:
-            horizon = 168
+        checkpoints = [6, 12, 24, 48, 72]
+        horizon = 72
 
         with self.read_connection() as conn:
             target_row = conn.execute(
@@ -3881,7 +3910,7 @@ class Database:
             peer_pub_cutoff_ts = max(birth_cutoff_ts, recent_cutoff_ts)
 
             def _fetch_merged_series(v_bvid: str, v_pub: int) -> list[tuple[int, Optional[int], int]]:
-                end_ts = min(now_epoch, v_pub + horizon * 3600 + 1800)
+                end_ts = min(now_epoch, v_pub + horizon * 3600 + 10800)
                 s_rows = conn.execute(
                     """
                     SELECT collected_at_ts, play_count, online_count
@@ -3917,14 +3946,14 @@ class Database:
                 target_pub > 0 and (birth_cutoff_ts == 0 or target_pub >= birth_cutoff_ts)
             )
             target_points: list[dict[str, Any]] = []
+            target_live_point: Optional[dict[str, Any]] = None
             if target_has_birth:
                 t_raw = _fetch_merged_series(bvid, target_pub)
-                target_points = self._stride_sample_real_series(
+                target_points, target_live_point = self._sample_fixed_checkpoints(
                     t_raw,
                     target_pub,
-                    horizon,
+                    checkpoints,
                     now_epoch,
-                    max_points=32,
                     current_play=int(target_row["play_count"] or 0),
                     current_online=int(target_row["last_online_count"] or 0),
                     include_live_tip=True,
@@ -3951,13 +3980,13 @@ class Database:
                 if v_pub <= 0:
                     continue
                 v_age_h = max(0.0, (now_epoch - v_pub) / 3600.0)
-                if v_age_h < 2.0:
+                if v_age_h < 5.5:
                     continue
                 raw = _fetch_merged_series(str(row["bvid"]), v_pub)
                 if not raw:
                     continue
-                pts = self._stride_sample_real_series(
-                    raw, v_pub, horizon, now_epoch, max_points=14, include_live_tip=False
+                pts, _ = self._sample_fixed_checkpoints(
+                    raw, v_pub, checkpoints, now_epoch, include_live_tip=False
                 )
                 if not pts:
                     continue
@@ -4025,6 +4054,26 @@ class Database:
                 p["tier"] = "low"
                 low_count += 1
 
+        # Per-checkpoint medians across peers for subtle column benchmark ticks
+        checkpoint_medians: dict[str, Optional[int]] = {}
+        for h in checkpoints:
+            vals = sorted(
+                pt["play"]
+                for p in peer_series
+                for pt in p["points"]
+                if pt["hour"] == h
+            )
+            if vals:
+                mid_i = len(vals) // 2
+                med = (
+                    vals[mid_i]
+                    if len(vals) % 2 == 1
+                    else int(round((vals[mid_i - 1] + vals[mid_i]) / 2))
+                )
+                checkpoint_medians[str(h)] = med
+            else:
+                checkpoint_medians[str(h)] = None
+
         target_cur_play = max(0, int(target_row["play_count"] or 0))
         target_like_cnt = max(0, int(target_row["like_count"] or 0))
         target_like_rate = (
@@ -4035,6 +4084,7 @@ class Database:
             "bvid": bvid,
             "uid": uid,
             "account_name": account_name,
+            "checkpoints": checkpoints,
             "horizon_hours": horizon,
             "peer_days": resolved_peer_days,
             "target_pubdate": target_pub,
@@ -4042,7 +4092,8 @@ class Database:
             "target_duration": max(0, int(target_row["duration"] or 0)),
             "target_final_play": target_cur_play,
             "target_like_rate": target_like_rate,
-            "target_has_birth_tracking": target_has_birth and len(target_points) >= 1,
+            "target_has_birth_tracking": target_has_birth
+            and (len(target_points) >= 1 or target_live_point is not None),
             "monitoring_started_ts": monitoring_started_ts,
             "thresholds": {
                 "hit_play": hit_play,
@@ -4053,9 +4104,11 @@ class Database:
                 "mid_count": mid_count,
                 "low_count": low_count,
             },
+            "checkpoint_medians": checkpoint_medians,
             "peer_count": len(peer_series),
             "target_title": str(target_row["title"] or bvid),
             "target_points": target_points,
+            "target_live_point": target_live_point,
             "peer_series": peer_series,
         }
 

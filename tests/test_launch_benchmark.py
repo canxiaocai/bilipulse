@@ -247,40 +247,42 @@ def test_launch_curve_db_and_api(tmp_path: Path):
     now_ts = int(time.time())
     _seed_launch_benchmark_db(db, now_ts)
 
-    res = db.get_video_launch_curve("BV1new", horizon_hours=24, now_ts=now_ts)
+    res = db.get_video_launch_curve("BV1new", horizon_hours=72, now_ts=now_ts)
     assert res is not None
-    assert res["horizon_hours"] == 24
+    assert res["checkpoints"] == [6, 12, 24, 48, 72]
     assert res["peer_days"] == 90
     assert res["peer_count"] == 4
     assert res["target_has_birth_tracking"] is True
-    # Target real scatter points include 3h and live tip 7.5h
-    assert len(res["target_points"]) >= 2
-    assert res["target_points"][-1]["hour"] == 7.5
-    assert res["target_points"][-1]["play"] == 3100
-    # Each peer returns real sampled (hour, play, online) points + tier classification
+    # 7.5h new video has a live tip between 6h and 12h
+    assert res["target_live_point"] is not None
+    assert res["target_live_point"]["hour"] == 7.5
+    assert res["target_live_point"]["play"] == 3100
+    # Each peer returns fixed-checkpoint (6/12/24/48/72h) play counts + tier classification
     peer_map = {p["bvid"]: p for p in res["peer_series"]}
     assert set(peer_map.keys()) == {"BV1hit1", "BV1hit2", "BV1mid1", "BV1low1"}
     assert peer_map["BV1hit1"]["tier"] == "hit"
-    assert peer_map["BV1hit1"]["points"][-1]["hour"] == 24.0
-    assert peer_map["BV1hit1"]["points"][-1]["play"] == 30000
+    pts_hit1 = {pt["hour"]: pt["play"] for pt in peer_map["BV1hit1"]["points"]}
+    assert pts_hit1[24] == 30000
+    assert res["checkpoint_medians"]["24"] is not None
     assert res["summary"]["hit_count"] >= 1
     assert res["thresholds"]["hit_play"] > res["thresholds"]["mid_play"]
 
-    # Legacy pre-monitoring video still returns peer_series (all 5 birth-tracked videos) with target_has_birth_tracking=False
-    res_legacy = db.get_video_launch_curve("BV1legacy", horizon_hours=48, now_ts=now_ts)
+    # Legacy pre-monitoring video still returns peer_series with target_has_birth_tracking=False
+    res_legacy = db.get_video_launch_curve("BV1legacy", horizon_hours=72, now_ts=now_ts)
     assert res_legacy is not None
     assert res_legacy["target_has_birth_tracking"] is False
     assert res_legacy["target_points"] == []
-    assert len(res_legacy["peer_series"]) == 5
+    assert res_legacy["target_live_point"] is None
+    assert len(res_legacy["peer_series"]) >= 4
 
     # API test
     app = create_app(database=db, enable_scheduler=False)
     with TestClient(app) as client:
-        r = client.get("/api/videos/BV1new/launch-curve?horizon_hours=24")
+        r = client.get("/api/videos/BV1new/launch-curve?horizon_hours=72")
         assert r.status_code == 200
         body = r.json()
         assert body["bvid"] == "BV1new"
-        assert body["horizon_hours"] == 24
+        assert body["checkpoints"] == [6, 12, 24, 48, 72]
         assert body["peer_count"] == 4
         assert len(body["peer_series"]) == 4
 

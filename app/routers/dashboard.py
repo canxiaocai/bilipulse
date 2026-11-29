@@ -558,10 +558,10 @@ async def get_video_launch_curve(
     response: Response,
     bvid: str,
     horizon_hours: int = Query(
-        default=48,
+        default=72,
         ge=6,
         le=168,
-        description="Time axis horizon in hours (24, 48, 72, or 168)",
+        description="Fixed checkpoints horizon (default 72 for 6/12/24/48/72h)",
     ),
     days: int = Query(
         default=90,

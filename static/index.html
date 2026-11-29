@@ -506,27 +506,20 @@
           <div class="scope-plot modal-plot" id="modalVideoLikeDeltaChart"></div>
         </section>
 
-        <section class="modal-chart-pane modal-benchmark-pane pane-amber" id="modalBenchmarkPane" aria-label="发布后时间与播放量散点分布图">
+        <section class="modal-chart-pane modal-benchmark-pane pane-amber" id="modalBenchmarkPane" aria-label="6/12/24/48/72小时起量散点对比图">
           <header class="modal-chart-head modal-benchmark-head">
             <div class="modal-chart-title-wrap">
               <span class="scope-kicker mono">同龄体检 · LAUNCH SCATTER</span>
               <div class="modal-benchmark-heading-row">
-                <h3 class="modal-chart-heading" id="modalBenchmarkTitle">同龄起量散点分布</h3>
+                <h3 class="modal-chart-heading" id="modalBenchmarkTitle">关键时刻播放量散点对比</h3>
                 <span class="muted mono modal-benchmark-meta" id="modalBenchmarkMeta">--</span>
               </div>
             </div>
-            <div class="bench-toolbar-controls">
-              <div class="bench-hours-group" id="modalCurveHorizonGroup" role="group" aria-label="时间轴范围">
-                <button type="button" class="bench-hour-btn mono" data-curve-horizon="24" aria-pressed="false">24h</button>
-                <button type="button" class="bench-hour-btn mono active" data-curve-horizon="48" aria-pressed="true">48h</button>
-                <button type="button" class="bench-hour-btn mono" data-curve-horizon="72" aria-pressed="false">72h</button>
-                <button type="button" class="bench-hour-btn mono" data-curve-horizon="168" aria-pressed="false">7天</button>
-              </div>
-            </div>
+            <span class="status-chip mono">6h · 12h · 24h · 48h · 72h</span>
           </header>
           <div class="bench-legend-bar" id="modalBenchmarkLegend" aria-label="分档图例"></div>
           <div class="scope-plot modal-benchmark-plot" id="modalBenchmarkChart">
-            <div class="chart-empty mono">正在加载同龄起量散点分布…</div>
+            <div class="chart-empty mono">正在加载 6/12/24/48/72h 起量散点…</div>
           </div>
         </section>
       </div>
@@ -1124,6 +1117,6 @@
   <!-- HUD Toast Notifications Stack -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261129e"></script>
+  <script type="module" src="/static/app.js?v=20261129f"></script>
 </body>
 </html>

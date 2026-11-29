@@ -2234,10 +2234,10 @@ function formatLaunchHourTick(h, horizon) {
 }
 
 /**
- * Renders the Time-Axis Launch Scatter Plot (X = hours since publication, Y = cumulative plays),
- * plotting real sampled scatter dots for all recent-90-day peers colored by final tier,
- * with interactive peer trajectory highlight on hover, click-to-open peer, and a prominent
- * pink scatter trail + diamond reticle for the currently opened video.
+ * Renders the Fixed-Checkpoint Launch Scatter Plot (X = 6h / 12h / 24h / 48h / 72h, Y = cumulative plays),
+ * plotting each recent-90-day peer video as one beeswarm-separated dot per checkpoint column,
+ * with peer trajectory highlight on hover, click-to-open peer, and prominent pink diamond markers
+ * + connecting line (+ live tip if <72h) for the currently opened video.
  *
  * @param {HTMLElement} container
  * @param {object} payload
@@ -2247,15 +2247,20 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
   if (!container) return;
   clearLaunchBenchmarkChart(container);
 
+  const checkpoints =
+    Array.isArray(payload?.checkpoints) && payload.checkpoints.length > 0
+      ? payload.checkpoints.map((h) => Number(h))
+      : [6, 12, 24, 48, 72];
   const peerSeries = Array.isArray(payload?.peer_series) ? payload.peer_series : [];
   const targetPts = Array.isArray(payload?.target_points) ? payload.target_points : [];
-  const horizon = Math.max(6, Number(payload?.horizon_hours || 48));
+  const targetLive = payload?.target_live_point || null;
+  const medians = payload?.checkpoint_medians || {};
   const onSelectVideo = typeof options.onSelectVideo === 'function' ? options.onSelectVideo : null;
 
   const hasAnyPeerPts = peerSeries.some((p) => Array.isArray(p.points) && p.points.length > 0);
-  if (!hasAnyPeerPts && targetPts.length === 0) {
+  if (!hasAnyPeerPts && targetPts.length === 0 && !targetLive) {
     container.innerHTML =
-      '<div class="chart-empty mono">该账号暂无可对标的新稿起量采样散点（需发布后持续采集）</div>';
+      '<div class="chart-empty mono">该账号暂无可对标的新稿 6/12/24/48/72h 起量数据（需发布后持续采集）</div>';
     return;
   }
 
@@ -2269,10 +2274,10 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
   const draw = () => {
     const rect = container.getBoundingClientRect();
     const W = Math.max(320, Math.round(rect.width || 680));
-    const H = W < 480 ? 256 : 292;
-    const pad = { l: 52, r: 24, t: 20, b: 38 };
-    const cw = Math.max(120, W - pad.l - pad.r);
-    const ch = Math.max(100, H - pad.t - pad.b);
+    const H = W < 480 ? 260 : 296;
+    const pad = { l: 52, r: 24, t: 22, b: 38 };
+    const cw = Math.max(160, W - pad.l - pad.r);
+    const ch = Math.max(110, H - pad.t - pad.b);
 
     let maxPlayRaw = 1000;
     for (const peer of peerSeries) {
@@ -2283,56 +2288,72 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
     for (const pt of targetPts) {
       if (Number(pt.play || 0) > maxPlayRaw) maxPlayRaw = Number(pt.play);
     }
+    if (targetLive && Number(targetLive.play || 0) > maxPlayRaw) {
+      maxPlayRaw = Number(targetLive.play);
+    }
 
     const yAxis = buildNiceAxis(maxPlayRaw, 4);
-    const mapX = (h) => pad.l + (Math.max(0, Math.min(horizon, Number(h || 0))) / horizon) * cw;
+    const nCols = checkpoints.length;
+    const colW = cw / nCols;
+    const colCenterX = (idx) => pad.l + (idx + 0.5) * colW;
     const mapY = (v) => pad.t + ch - (Math.max(0, Number(v || 0)) / yAxis.max) * ch;
 
-    const xTicks =
-      horizon <= 24
-        ? [0, 4, 8, 12, 16, 20, 24]
-        : horizon <= 48
-          ? [0, 8, 16, 24, 32, 40, 48]
-          : horizon <= 72
-            ? [0, 12, 24, 36, 48, 60, 72]
-            : [0, 24, 48, 72, 96, 120, 144, 168];
+    const mapHourToX = (h) => {
+      const val = Number(h || 0);
+      const exactIdx = checkpoints.indexOf(val);
+      if (exactIdx >= 0) return colCenterX(exactIdx);
+      if (val < checkpoints[0]) {
+        const ratio = Math.max(0.15, val / Math.max(1, checkpoints[0]));
+        return pad.l + ratio * (colCenterX(0) - pad.l);
+      }
+      for (let i = 0; i < nCols - 1; i += 1) {
+        if (val >= checkpoints[i] && val <= checkpoints[i + 1]) {
+          const frac = (val - checkpoints[i]) / Math.max(1, checkpoints[i + 1] - checkpoints[i]);
+          return colCenterX(i) + frac * (colCenterX(i + 1) - colCenterX(i));
+        }
+      }
+      return colCenterX(nCols - 1);
+    };
 
+    // Grid + column vertical guides
     let gridMarkup = '';
-    for (const xv of xTicks) {
-      const xx = mapX(xv);
-      gridMarkup += `<line x1="${f2(xx)}" y1="${pad.t}" x2="${f2(xx)}" y2="${H - pad.b}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
-      gridMarkup += `<text x="${f2(xx)}" y="${H - pad.b + 15}" text-anchor="middle" class="bench-axis-text">${escapeText(formatLaunchHourTick(xv, horizon))}</text>`;
-    }
     for (const yv of yAxis.ticks) {
       const yy = mapY(yv);
       gridMarkup += `<line x1="${pad.l}" y1="${f2(yy)}" x2="${W - pad.r}" y2="${f2(yy)}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
       gridMarkup += `<text x="${pad.l - 7}" y="${f2(yy + 3.5)}" text-anchor="end" class="bench-axis-text">${yv === 0 ? '0' : escapeText(formatCompactCount(yv))}</text>`;
     }
 
-    const xTitle = horizon >= 168 ? '发布后经过时间（0h → 7天）' : `发布后经过时间（0h → ${horizon}h）`;
-    gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 5}" text-anchor="middle" class="bench-axis-title">${escapeText(xTitle)}</text>`;
+    let medianMarkup = '';
+    const maxSpread = Math.min(28, Math.max(10, colW * 0.28));
+    for (let i = 0; i < nCols; i += 1) {
+      const h = checkpoints[i];
+      const cx = colCenterX(i);
+      gridMarkup += `<line x1="${f2(cx)}" y1="${pad.t}" x2="${f2(cx)}" y2="${H - pad.b}" stroke="var(--line-grid)" stroke-width="1" stroke-opacity="0.75" />`;
+      gridMarkup += `<text x="${f2(cx)}" y="${H - pad.b + 16}" text-anchor="middle" class="bench-axis-text" style="font-weight:600;fill:var(--text-secondary)">${h}h</text>`;
+
+      const med = medians[String(h)];
+      if (med != null && Number.isFinite(Number(med))) {
+        const my = mapY(med);
+        const halfW = Math.min(26, maxSpread + 4);
+        medianMarkup += `
+          <line x1="${f2(cx - halfW)}" y1="${f2(my)}" x2="${f2(cx + halfW)}" y2="${f2(my)}" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="3 2" />
+        `;
+      }
+    }
+
+    gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 5}" text-anchor="middle" class="bench-axis-title">发布后固定观测时刻</text>`;
     gridMarkup += `<text x="13" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 13 ${f2(pad.t + ch / 2)})" class="bench-axis-title">累计播放量</text>`;
 
-    // Flatten all interactive scatter dots (render low -> mid -> hit -> target)
-    const tierOrder = { low: 0, mid: 1, hit: 2 };
-    const orderedPeers = [...peerSeries].sort(
-      (a, b) => (tierOrder[a.tier] ?? 0) - (tierOrder[b.tier] ?? 0)
-    );
-
+    // Place peer dots per column with gentle beeswarm horizontal spread so zero dots collide
     const allDots = [];
     const peerByBvid = new Map();
-    let peerDotsMarkup = '';
+    const byCol = new Map(checkpoints.map((h) => [h, []]));
 
-    for (const peer of orderedPeers) {
-      const col = tierColors[peer.tier] || tierColors.low;
-      const r = peer.tier === 'hit' ? 3.8 : peer.tier === 'mid' ? 3.3 : 2.9;
-      const op = peer.tier === 'hit' ? '0.84' : peer.tier === 'mid' ? '0.78' : '0.48';
-      const plottedPts = [];
+    for (const peer of peerSeries) {
       for (const pt of peer.points || []) {
-        if (Number(pt.hour) > horizon + 0.05) continue;
-        const cx = mapX(pt.hour);
-        const cy = mapY(pt.play);
-        const dot = {
+        const h = Number(pt.hour);
+        if (!byCol.has(h)) continue;
+        byCol.get(h).push({
           is_target: false,
           bvid: peer.bvid,
           title: peer.title,
@@ -2343,65 +2364,141 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
           play_count_7d: peer.play_count_7d,
           like_rate: peer.like_rate,
           tier: peer.tier,
-          hour: Number(pt.hour),
+          hour: h,
           play: Number(pt.play || 0),
           online: pt.online != null ? Number(pt.online) : null,
-          _cx: cx,
-          _cy: cy,
-        };
-        allDots.push(dot);
-        plottedPts.push(dot);
-        peerDotsMarkup += `<circle class="bench-scatter-pt" cx="${f2(cx)}" cy="${f2(cy)}" r="${r}" fill="${col}" fill-opacity="${op}" />`;
-      }
-      if (plottedPts.length > 0) {
-        peerByBvid.set(peer.bvid, { peer, pts: plottedPts, col });
+          _cx: mapHourToX(h),
+          _cy: mapY(pt.play),
+        });
       }
     }
 
-    // Target video scatter dots + subtle connecting trail + diamond reticle at latest tip
+    const tierOrder = { low: 0, mid: 1, hit: 2 };
+    let peerDotsMarkup = '';
+    const dotGap = 9.5;
+
+    for (let ci = 0; ci < nCols; ci += 1) {
+      const h = checkpoints[ci];
+      const baseX = colCenterX(ci);
+      const colDots = byCol.get(h) || [];
+      colDots.sort((a, b) => a._cy - b._cy);
+      const placed = [];
+
+      for (const d of colDots) {
+        let bestDx = 0;
+        const stepDx = 7.5;
+        for (let ring = 0; ring <= 8; ring += 1) {
+          const candidates = ring === 0 ? [0] : [-ring * stepDx, ring * stepDx];
+          let found = false;
+          for (const dx of candidates) {
+            if (Math.abs(dx) > maxSpread) continue;
+            const tx = baseX + dx;
+            const collides = placed.some(
+              (p) => Math.hypot(p._cx - tx, p._cy - d._cy) < dotGap
+            );
+            if (!collides) {
+              bestDx = dx;
+              found = true;
+              break;
+            }
+          }
+          if (found) break;
+        }
+        d._cx = baseX + bestDx;
+        placed.push(d);
+      }
+
+      // Draw low -> mid -> hit so hits sit cleanly on top
+      placed.sort((a, b) => (tierOrder[a.tier] ?? 0) - (tierOrder[b.tier] ?? 0));
+      for (const d of placed) {
+        allDots.push(d);
+        if (!peerByBvid.has(d.bvid)) {
+          peerByBvid.set(d.bvid, { pts: [], col: tierColors[d.tier] || tierColors.low });
+        }
+        peerByBvid.get(d.bvid).pts.push(d);
+        const col = tierColors[d.tier] || tierColors.low;
+        const r = d.tier === 'hit' ? 4.6 : d.tier === 'mid' ? 4.0 : 3.5;
+        const op = d.tier === 'hit' ? '0.9' : d.tier === 'mid' ? '0.84' : '0.6';
+        peerDotsMarkup += `<circle class="bench-scatter-pt" cx="${f2(d._cx)}" cy="${f2(d._cy)}" r="${r}" fill="${col}" fill-opacity="${op}" stroke="var(--bg-surface)" stroke-width="0.9" />`;
+      }
+    }
+
+    for (const entry of peerByBvid.values()) {
+      entry.pts.sort((a, b) => a.hour - b.hour);
+    }
+
+    // Current video markers at reached fixed checkpoints + optional live tip between checkpoints
     let targetMarkup = '';
-    const clampedTarget = targetPts.filter((p) => Number(p.hour) <= horizon + 0.05);
-    if (clampedTarget.length > 0) {
-      const plottedTarget = clampedTarget.map((pt) => {
-        const cx = mapX(pt.hour);
-        const cy = mapY(pt.play);
-        const dot = {
-          is_target: true,
-          bvid: payload.bvid,
-          title: payload.target_title || payload.bvid,
-          pubdate: payload.target_pubdate,
-          duration: payload.target_duration,
-          age_hours: payload.target_age_hours,
-          final_play: payload.target_final_play,
-          play_count_7d: null,
-          like_rate: payload.target_like_rate,
-          tier: 'target',
-          hour: Number(pt.hour),
-          play: Number(pt.play || 0),
-          online: pt.online != null ? Number(pt.online) : null,
-          _cx: cx,
-          _cy: cy,
-        };
-        allDots.push(dot);
-        return dot;
-      });
+    const plottedTarget = [];
+    for (const pt of targetPts) {
+      const dot = {
+        is_target: true,
+        is_live: false,
+        bvid: payload.bvid,
+        title: payload.target_title || payload.bvid,
+        pubdate: payload.target_pubdate,
+        duration: payload.target_duration,
+        age_hours: payload.target_age_hours,
+        final_play: payload.target_final_play,
+        play_count_7d: null,
+        like_rate: payload.target_like_rate,
+        tier: 'target',
+        hour: Number(pt.hour),
+        play: Number(pt.play || 0),
+        online: pt.online != null ? Number(pt.online) : null,
+        _cx: mapHourToX(pt.hour),
+        _cy: mapY(pt.play),
+      };
+      plottedTarget.push(dot);
+      allDots.push(dot);
+    }
+    let liveDot = null;
+    if (targetLive) {
+      liveDot = {
+        is_target: true,
+        is_live: true,
+        bvid: payload.bvid,
+        title: payload.target_title || payload.bvid,
+        pubdate: payload.target_pubdate,
+        duration: payload.target_duration,
+        age_hours: payload.target_age_hours,
+        final_play: payload.target_final_play,
+        play_count_7d: null,
+        like_rate: payload.target_like_rate,
+        tier: 'target',
+        hour: Number(targetLive.hour),
+        play: Number(targetLive.play || 0),
+        online: targetLive.online != null ? Number(targetLive.online) : null,
+        _cx: mapHourToX(targetLive.hour),
+        _cy: mapY(targetLive.play),
+      };
+      allDots.push(liveDot);
+    }
 
-      if (plottedTarget.length >= 2) {
-        const tPath = plottedTarget
-          .map((p, i) => `${i === 0 ? 'M' : 'L'}${f2(p._cx)},${f2(p._cy)}`)
-          .join(' ');
-        targetMarkup += `<path d="${tPath}" fill="none" stroke="var(--sig-pink)" stroke-width="2" stroke-opacity="0.78" stroke-linecap="round" stroke-linejoin="round" />`;
-      }
-      for (let i = 0; i < plottedTarget.length - 1; i += 1) {
-        const p = plottedTarget[i];
-        targetMarkup += `<circle cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="3.4" fill="var(--sig-pink)" stroke="var(--bg-surface)" stroke-width="1" />`;
-      }
+    if (plottedTarget.length >= 2) {
+      const tPath = plottedTarget
+        .map((p, i) => `${i === 0 ? 'M' : 'L'}${f2(p._cx)},${f2(p._cy)}`)
+        .join(' ');
+      targetMarkup += `<path d="${tPath}" fill="none" stroke="var(--sig-pink)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />`;
+    }
+    if (liveDot && plottedTarget.length >= 1) {
+      const prev = plottedTarget[plottedTarget.length - 1];
+      targetMarkup += `<line x1="${f2(prev._cx)}" y1="${f2(prev._cy)}" x2="${f2(liveDot._cx)}" y2="${f2(liveDot._cy)}" stroke="var(--sig-pink)" stroke-width="1.8" stroke-dasharray="4 3" />`;
+    }
 
-      const tip = plottedTarget[plottedTarget.length - 1];
+    for (const p of plottedTarget) {
+      const r = 5.4;
+      targetMarkup += `<polygon points="${f2(p._cx)},${f2(p._cy - r)} ${f2(p._cx + r)},${f2(p._cy)} ${f2(p._cx)},${f2(p._cy + r)} ${f2(p._cx - r)},${f2(p._cy)}" fill="var(--sig-pink)" stroke="var(--bg-surface)" stroke-width="1.6" />`;
+    }
+
+    const tip = liveDot || (plottedTarget.length ? plottedTarget[plottedTarget.length - 1] : null);
+    if (tip) {
       const tx = tip._cx;
       const ty = tip._cy;
-      const r = 6;
-      const pillText = `★ 当前稿件 (${Number(tip.hour.toFixed(1))}h · ${formatCompactCount(tip.play)})`;
+      const r = 6.4;
+      const pillText = tip.is_live
+        ? `★ 当前(${tip.hour}h) · ${formatCompactCount(tip.play)}`
+        : `★ 当前稿件 (${tip.hour}h · ${formatCompactCount(tip.play)})`;
       const pillPadX = 6;
       const pillW = Math.min(234, pillText.length * 7.2 + pillPadX * 2 + 8);
       const anchor = tx + 16 + pillW <= W - pad.r ? 'start' : 'end';
@@ -2409,10 +2506,6 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       const ry = Math.max(pad.t + 4, Math.min(H - pad.b - 24, ty - 14));
 
       targetMarkup += `
-        <g class="bench-target-ref-lines" pointer-events="none">
-          <line x1="${pad.l}" y1="${f2(ty)}" x2="${f2(tx)}" y2="${f2(ty)}" stroke="var(--sig-pink)" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="3 3" />
-          <line x1="${f2(tx)}" y1="${f2(ty)}" x2="${f2(tx)}" y2="${H - pad.b}" stroke="var(--sig-pink)" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="3 3" />
-        </g>
         <circle class="bench-target-halo" cx="${f2(tx)}" cy="${f2(ty)}" r="14" fill="var(--sig-pink)" fill-opacity="0.22" />
         <circle cx="${f2(tx)}" cy="${f2(ty)}" r="10" fill="none" stroke="var(--sig-pink)" stroke-width="1.3" stroke-dasharray="3 2" />
         <polygon points="${f2(tx)},${f2(ty - r)} ${f2(tx + r)},${f2(ty)} ${f2(tx)},${f2(ty + r)} ${f2(tx - r)},${f2(ty)}" fill="var(--sig-pink)" stroke="var(--bg-surface)" stroke-width="1.8" />
@@ -2425,15 +2518,15 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
 
     container.innerHTML = `
       <div class="bench-canvas-wrap">
-        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="发布后时间与播放量散点分布图">
+        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="发布后 6/12/24/48/72 小时播放量散点图">
           <g class="bench-grid-layer">${gridMarkup}</g>
+          <g class="bench-median-layer">${medianMarkup}</g>
           <g class="bench-dots-layer">${peerDotsMarkup}</g>
           <g class="bench-hover-trail-layer"></g>
           <g class="bench-target-layer">${targetMarkup}</g>
           <g class="bench-crosshair-layer" style="display:none">
             <line class="bench-guide-x" x1="${pad.l}" y1="0" x2="${W - pad.r}" y2="0" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="2 2" />
-            <line class="bench-guide-y" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="2 2" />
-            <circle class="bench-focus-ring" cx="0" cy="0" r="8" fill="none" stroke="var(--sig-cyan)" stroke-width="1.6" />
+            <circle class="bench-focus-ring" cx="0" cy="0" r="8.5" fill="none" stroke="var(--sig-cyan)" stroke-width="1.6" />
           </g>
         </svg>
         <div class="bench-hud hidden" aria-hidden="true"></div>
@@ -2444,7 +2537,6 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
     const hoverTrail = container.querySelector('.bench-hover-trail-layer');
     const crosshair = container.querySelector('.bench-crosshair-layer');
     const guideX = container.querySelector('.bench-guide-x');
-    const guideY = container.querySelector('.bench-guide-y');
     const focusRing = container.querySelector('.bench-focus-ring');
     const hud = container.querySelector('.bench-hud');
     if (!svg || !hud || !crosshair || !hoverTrail) return;
@@ -2458,7 +2550,6 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       let best = null;
       let bestD = 22;
       for (const d of allDots) {
-        // Give current video dots slight priority on ties
         const dist = Math.hypot(d._cx - px, d._cy - py) - (d.is_target ? 2.5 : 0);
         if (dist < bestD) {
           bestD = dist;
@@ -2472,7 +2563,6 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       activeDot = dot;
       const col = tierColors[dot.tier] || tierColors.low;
 
-      // Highlight full trajectory of the hovered peer video so the user sees its climb across time
       if (!dot.is_target && peerByBvid.has(dot.bvid)) {
         const entry = peerByBvid.get(dot.bvid);
         const pathD = entry.pts
@@ -2481,11 +2571,11 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
         const ptsSvg = entry.pts
           .map(
             (p) =>
-              `<circle cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="4.2" fill="${entry.col}" stroke="var(--bg-surface)" stroke-width="1.2" />`
+              `<circle cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="4.8" fill="${entry.col}" stroke="var(--bg-surface)" stroke-width="1.4" />`
           )
           .join('');
         hoverTrail.innerHTML = `
-          ${entry.pts.length >= 2 ? `<path d="${pathD}" fill="none" stroke="${entry.col}" stroke-width="1.8" stroke-opacity="0.85" />` : ''}
+          ${entry.pts.length >= 2 ? `<path d="${pathD}" fill="none" stroke="${entry.col}" stroke-width="2" stroke-opacity="0.9" />` : ''}
           ${ptsSvg}
         `;
       } else {
@@ -2495,20 +2585,23 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       crosshair.style.display = '';
       guideX.setAttribute('y1', f2(dot._cy));
       guideX.setAttribute('y2', f2(dot._cy));
-      guideY.setAttribute('x1', f2(dot._cx));
-      guideY.setAttribute('x2', f2(dot._cx));
       focusRing.setAttribute('cx', f2(dot._cx));
       focusRing.setAttribute('cy', f2(dot._cy));
       focusRing.setAttribute('stroke', col);
 
       const tierLabelMap = {
-        target: '★ 当前稿件',
+        target: dot.is_live ? `★ 当前实时 (${dot.hour}h)` : `★ 当前稿件 (${dot.hour}h)`,
         hit: '爆款档',
         mid: '中热档',
         low: '平淡档',
       };
       const finalLabel = dot.play_count_7d != null && dot.age_hours >= 168 ? '7日播放' : '累计总播';
-      const hourStr = formatLaunchHourTick(dot.hour, horizon);
+      const medAtH = medians[String(dot.hour)];
+      let diffHtml = '';
+      if (medAtH != null && medAtH > 0) {
+        const pct = Math.round(((dot.play - medAtH) / medAtH) * 100);
+        diffHtml = `<span>较同节点中位</span><strong>${pct >= 0 ? '+' : ''}${pct}%</strong>`;
+      }
 
       hud.innerHTML = `
         <div class="bench-hud-head">
@@ -2517,8 +2610,8 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
         </div>
         <div class="bench-hud-title">${escapeText(dot.title)}</div>
         <div class="bench-hud-grid mono">
-          <span>发布后时刻</span><strong>${escapeText(hourStr)}</strong>
-          <span>当时播放量</span><strong>${Number(dot.play || 0).toLocaleString('zh-CN')}</strong>
+          <span>${dot.hour}h 播放量</span><strong>${Number(dot.play || 0).toLocaleString('zh-CN')}</strong>
+          ${diffHtml}
           ${dot.online != null ? `<span>当时在看</span><strong>${Number(dot.online).toLocaleString('zh-CN')} 人</strong>` : ''}
           <span>${escapeText(finalLabel)}</span><strong>${Number(dot.final_play || 0).toLocaleString('zh-CN')}</strong>
           <span>点赞率</span><strong>${Number(dot.like_rate || 0).toFixed(1)}%</strong>
@@ -2533,7 +2626,7 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       const dotX = dot._cx * scaleX;
       const dotY = dot._cy * scaleY;
       const hudW = hud.offsetWidth || 244;
-      const hudH = hud.offsetHeight || 148;
+      const hudH = hud.offsetHeight || 152;
       const left =
         dotX + 14 + hudW <= sRect.width - 6
           ? dotX + 14

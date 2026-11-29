@@ -9,7 +9,7 @@ import {
   clearChartsInGroup,
   renderLaunchCurveChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261129e";
+} from "./charts.js?v=20261129f";
 import {
   animateNumber,
   runViewTransition,
@@ -28,7 +28,7 @@ import {
   reorderDemoAccounts,
   buildFallbackCoverSvg,
   buildDemoAvatarSvg,
-} from "./demo-data.js?v=20261129e";
+} from "./demo-data.js?v=20261129f";
 
 const THEME_STORAGE_KEY = "bilipulse_theme";
 const ACTIVE_UID_STORAGE_KEY = "bilipulse_active_uid";
@@ -3973,7 +3973,7 @@ function renderModalBenchmarkHeader(payload) {
   const titleEl = document.getElementById("modalBenchmarkTitle");
   const metaEl = document.getElementById("modalBenchmarkMeta");
   if (!payload) {
-    if (titleEl) titleEl.textContent = "同龄起量散点分布";
+    if (titleEl) titleEl.textContent = "关键时刻播放量散点对比";
     if (metaEl) metaEl.textContent = "--";
     return;
   }
@@ -3982,17 +3982,15 @@ function renderModalBenchmarkHeader(payload) {
   const peerDays = Number(payload.peer_days ?? 90);
   const scopeLabel =
     peerDays === 90 ? "近3个月" : peerDays > 0 ? `近${peerDays}天` : "全部";
-  const horizon = Number(payload.horizon_hours || 48);
-  const horizonText = horizon >= 168 ? "7天" : `${horizon}h`;
   if (titleEl) {
-    titleEl.textContent = `发布后 ${horizonText} 起量散点分布`;
+    titleEl.textContent = "关键时刻播放量散点对比";
   }
   if (metaEl) {
     const parts = [`${scopeLabel}同账号 ${peerCnt} 支历史稿`];
     if (!payload.target_has_birth_tracking) {
       parts.push("本稿早于监控起点，仅展示历史散点");
     } else {
-      parts.push("悬停高亮单稿轨迹，点击可跳转");
+      parts.push("虚线横杠为各节点中位数 · 悬停高亮单稿折线");
     }
     metaEl.textContent = parts.join(" · ");
   }
@@ -4002,7 +4000,6 @@ function paintModalBenchmarkPayload(payload) {
   const chartEl = document.getElementById("modalBenchmarkChart");
   if (!chartEl) return;
   state.modalBenchPayload = payload;
-  syncModalBenchmarkControls(payload);
   renderModalBenchmarkHeader(payload);
   renderModalBenchmarkLegend(payload);
   renderLaunchCurveChart(chartEl, payload, {
@@ -4018,7 +4015,6 @@ async function loadVideoLaunchBenchmark(bvid, _hours = null, { silent = false } 
   const chartEl = document.getElementById("modalBenchmarkChart");
   if (!bvid || !chartEl) return;
 
-  const curveHorizon = Number(state.modalCurveHorizon || 48);
   const reqId = ++state.modalBenchReqSeq;
   if (state.modalBenchAbortController) {
     state.modalBenchAbortController.abort();
@@ -4026,7 +4022,7 @@ async function loadVideoLaunchBenchmark(bvid, _hours = null, { silent = false } 
   }
 
   if (state.demoMode) {
-    const payload = getDemoVideoLaunchCurve(state, bvid, curveHorizon);
+    const payload = getDemoVideoLaunchCurve(state, bvid, 72);
     if (state.modalBvid !== bvid || reqId !== state.modalBenchReqSeq) return;
     if (payload) {
       requestAnimationFrame(() => {
@@ -4038,7 +4034,7 @@ async function loadVideoLaunchBenchmark(bvid, _hours = null, { silent = false } 
     return;
   }
 
-  const cacheKey = `scatter_time::${bvid}::${curveHorizon}`;
+  const cacheKey = `fixed_cp::${bvid}`;
   const cached = !silent ? state.launchBenchmarkCache.get(cacheKey) : null;
   const nowMs = Date.now();
   let paintedFromCache = false;
@@ -4056,13 +4052,13 @@ async function loadVideoLaunchBenchmark(bvid, _hours = null, { silent = false } 
 
   if (!silent && !paintedFromCache) {
     clearLaunchBenchmarkChart(chartEl);
-    chartEl.innerHTML = '<div class="chart-empty mono">正在加载同龄起量散点分布…</div>';
+    chartEl.innerHTML = '<div class="chart-empty mono">正在加载 6/12/24/48/72h 起量散点…</div>';
   }
 
   const controller = new AbortController();
   state.modalBenchAbortController = controller;
   try {
-    const url = `/api/videos/${encodeURIComponent(bvid)}/launch-curve?horizon_hours=${encodeURIComponent(String(curveHorizon))}`;
+    const url = `/api/videos/${encodeURIComponent(bvid)}/launch-curve?horizon_hours=72`;
     const payload = await apiFetch(url, { signal: controller.signal });
     const modal = document.getElementById("videoModal");
     if (state.modalBvid !== bvid || reqId !== state.modalBenchReqSeq) return;
