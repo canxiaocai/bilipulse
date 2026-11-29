@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import threading
 import time
 from typing import Any, Optional
@@ -29,6 +31,28 @@ def _get_accounts_cache(request: Request) -> tuple[dict[str, Any], threading.Loc
     return cache, lock
 
 
+def _etag_matches(request: Request, etag: str) -> bool:
+    inm = request.headers.get("if-none-match", "")
+    if not inm:
+        return False
+    return inm.strip() == etag or etag in [part.strip() for part in inm.split(",")]
+
+
+def _build_accounts_response(
+    request: Request, json_bytes: bytes, etag: str
+) -> Response:
+    headers = {
+        "Cache-Control": "no-store",
+        "ETag": etag,
+    }
+    event_bus = getattr(request.app.state, "event_bus", None)
+    if event_bus is not None:
+        headers["X-Data-Revision"] = str(event_bus.revision)
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=json_bytes, media_type="application/json", headers=headers)
+
+
 def _validate_uid(raw_uid: str) -> str:
     clean_uid = raw_uid.strip()
     if not clean_uid or not clean_uid.isdigit():
@@ -50,8 +74,7 @@ def _emit_accounts_event(
 
 
 @router.get("/accounts", response_model=AccountsListOut)
-async def list_accounts(request: Request, response: Response) -> AccountsListOut:
-    response.headers["Cache-Control"] = "no-store"
+async def list_accounts(request: Request) -> Response:
     db = request.app.state.db
     crawl_service = request.app.state.crawl_service
     crawling_uid = crawl_service.crawling_uid or ""
@@ -67,9 +90,9 @@ async def list_accounts(request: Request, response: Response) -> AccountsListOut
     with cache_lock:
         cached = cache.get("entry")
         if cached is not None:
-            cached_stamp, cached_at, cached_out = cached
+            cached_stamp, cached_at, cached_bytes, cached_etag = cached
             if cached_stamp == stamp and (now_mono - cached_at) < ACCOUNTS_CACHE_TTL_SEC:
-                return cached_out
+                return _build_accounts_response(request, cached_bytes, cached_etag)
 
     def _load() -> tuple[str, list[dict[str, Any]]]:
         with db.read_session():
@@ -82,6 +105,8 @@ async def list_accounts(request: Request, response: Response) -> AccountsListOut
         active_uid=active_uid,
         accounts=[AccountSummary(**a) for a in accounts],
     )
+    json_bytes = result.model_dump_json().encode("utf-8")
+    etag = f'W/"{hashlib.blake2b(json_bytes, digest_size=10).hexdigest()}"'
     end_ver = (
         db.get_accounts_version()
         if hasattr(db, "get_accounts_version")
@@ -89,8 +114,8 @@ async def list_accounts(request: Request, response: Response) -> AccountsListOut
     )
     if (end_ver, crawl_service.crawling_uid or "") == stamp:
         with cache_lock:
-            cache["entry"] = (stamp, time.monotonic(), result)
-    return result
+            cache["entry"] = (stamp, time.monotonic(), json_bytes, etag)
+    return _build_accounts_response(request, json_bytes, etag)
 
 
 def _schedule_account_bootstrap(

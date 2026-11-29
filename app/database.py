@@ -3183,6 +3183,78 @@ class Database:
         truncated = total_in_window >= limit
         return (items, truncated, total_in_window)
 
+    def get_multi_window_chart_snapshots(
+        self,
+        uid: str,
+        hours_list: list[int],
+        *,
+        limit: int = 50000,
+        max_points: Optional[int] = 480,
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch multiple chart time-windows in a single SQLite index scan."""
+        clean_hours = sorted({max(0, int(h)) for h in hours_list})
+        if not clean_hours:
+            return {}
+
+        need_all = 0 in clean_hours
+        max_window = max(clean_hours)
+        now_ts = int(time.time())
+        params: list[Any] = [uid]
+        where = "WHERE uid = ?"
+        if not need_all and max_window > 0:
+            params.append(now_ts - max_window * 3600)
+            where += " AND collected_at_ts >= ?"
+        params.append(limit)
+
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT collected_at, collected_at_ts, follower_count, online_viewers_total
+                FROM account_snapshots
+                {where}
+                ORDER BY collected_at_ts DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+
+        all_items = [
+            {
+                "collected_at": r["collected_at"],
+                "collected_at_ts": r["collected_at_ts"],
+                "follower_count": r["follower_count"],
+                "online_viewers_total": r["online_viewers_total"],
+            }
+            for r in reversed(rows)
+        ]
+        all_ts = [int(item["collected_at_ts"] or 0) for item in all_items]
+        truncated_root = len(all_items) >= limit
+
+        result: dict[str, dict[str, Any]] = {}
+        for h in clean_hours:
+            if h == 0:
+                window_items = all_items
+            else:
+                cutoff = now_ts - h * 3600
+                start_idx = bisect.bisect_left(all_ts, cutoff)
+                window_items = all_items[start_idx:]
+
+            total_in_window = len(window_items)
+            if max_points is not None and max_points > 0 and total_in_window > max_points:
+                snaps = self._downsample_account_snapshots(window_items, max_points=max_points)
+                downsampled = True
+            else:
+                snaps = window_items
+                downsampled = truncated_root and (h == 0 or h == max_window)
+
+            result[str(h)] = {
+                "hours": h,
+                "snapshots": snaps,
+                "downsampled": downsampled,
+                "total_in_window": total_in_window,
+            }
+        return result
+
     def get_recent_snapshots(self, uid: str, limit: int = 30) -> list[dict[str, Any]]:
         with self.read_connection() as conn:
             rows = conn.execute(

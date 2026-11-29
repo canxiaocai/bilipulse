@@ -4,7 +4,7 @@
  * ResizeObserver crisp re-layout, linked crosshair sync, and sharp 0px / 45deg geometry.
  */
 
-import { prefersReducedMotion } from './motion.js';
+import { prefersReducedMotion } from './motion.js?v=20261130a';
 
 /** @type {WeakMap<HTMLElement, object>} */
 const containerRegistry = new WeakMap();
@@ -731,34 +731,48 @@ export function clearChartsInGroup(syncGroup) {
 export function renderTelemetryChart(container, points, options = {}) {
   if (!container) return;
 
-  const existing = containerRegistry.get(container);
-  if (existing) {
-    disposeInstance(existing);
-    containerRegistry.delete(container);
-  }
-
   const {
     channelColor = 'var(--sig-cyan)',
     fillId = '',
     label = '数值',
     formatValue = (v) => Math.round(v).toLocaleString('zh-CN'),
     animate = true,
-    animateDuration = 520,
+    animateDuration = 240,
     syncGroup = null,
     onHover = null,
     emptyText = '暂无采样波形',
   } = options;
-  const resolvedAnimMs = Math.max(80, Math.min(1200, Math.round(Number(animateDuration) || 520)));
-  const resolvedAreaDelayMs = Math.min(50, Math.round(resolvedAnimMs * 0.12));
+
+  const normalized = normalizePoints(points);
+  const themeKey =
+    typeof document !== 'undefined'
+      ? document.documentElement?.dataset?.theme || 'dark'
+      : 'dark';
+  const lastPt = normalized.length > 0 ? normalized[normalized.length - 1] : null;
+  const firstPt = normalized.length > 0 ? normalized[0] : null;
+  const midPt = normalized.length > 2 ? normalized[normalized.length >> 1] : null;
+  const dataSig = `${themeKey}|${channelColor}|${normalized.length}|${firstPt?.tsMs ?? ''}:${firstPt?.value ?? ''}|${midPt?.tsMs ?? ''}:${midPt?.value ?? ''}|${lastPt?.tsMs ?? ''}:${lastPt?.value ?? ''}|${emptyText}`;
+
+  const existing = containerRegistry.get(container);
+  if (existing && !existing.disposed && existing.dataSig === dataSig && !animate) {
+    // Exact same telemetry series, theme, and channel already rendered — skip full SVG rebuild
+    return;
+  }
+  if (existing) {
+    disposeInstance(existing);
+    containerRegistry.delete(container);
+  }
+  const resolvedAnimMs = Math.max(60, Math.min(1200, Math.round(Number(animateDuration) || 240)));
+  const resolvedAreaDelayMs = Math.min(35, Math.round(resolvedAnimMs * 0.12));
 
   if (
     typeof window !== 'undefined' &&
+    !container.style.position &&
     window.getComputedStyle(container).position === 'static'
   ) {
     container.style.position = 'relative';
   }
 
-  const normalized = normalizePoints(points);
   const gradUid = fillId
     ? `${String(fillId).replace(/[^a-zA-Z0-9_-]/g, '')}-${++gradientSeq}`
     : `scope-grad-${++gradientSeq}`;
@@ -766,6 +780,7 @@ export function renderTelemetryChart(container, points, options = {}) {
   const instance = {
     container,
     points: normalized,
+    dataSig,
     channelColor,
     gradUid,
     label,

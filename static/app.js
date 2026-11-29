@@ -9,26 +9,83 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261129g";
+} from "./charts.js?v=20261130a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261121c";
+} from "./motion.js?v=20261130a";
 import {
-  createDemoDataset,
-  tickDemoDataset,
-  getDemoDashboard,
-  getDemoVideoHistory,
-  getDemoVideoLaunchBenchmark,
-  getDemoAccounts,
-  switchDemoAccount,
-  reorderDemoAccounts,
-  buildFallbackCoverSvg,
-  buildDemoAvatarSvg,
-} from "./demo-data.js?v=20261129g";
+  readBootSnapshot,
+  writeBootSnapshot,
+  clearBootSnapshot,
+  idbPut,
+  idbPutMany,
+  idbGetAllRecent,
+  idbClearAll,
+  getCachedEtagEntry,
+  setCachedEtagEntry,
+  clearCachedEtags,
+} from "./cache-store.js?v=20261130a";
+
+let demoMod = null;
+let demoModPromise = null;
+
+async function ensureDemoModule() {
+  if (demoMod) return demoMod;
+  if (!demoModPromise) {
+    demoModPromise = import("./demo-data.js?v=20261130a").then((mod) => {
+      demoMod = mod;
+      return mod;
+    });
+  }
+  return demoModPromise;
+}
+
+function sanitizeFallbackSvgText(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function buildFallbackCoverSvg(seedText = "暂无封面") {
+  const safeLabel = sanitizeFallbackSvgText(String(seedText || "暂无封面").slice(0, 14));
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180">
+    <rect width="320" height="180" fill="#0A0E17"/>
+    <line x1="0" y1="60" x2="320" y2="60" stroke="#1B2434" stroke-width="1"/>
+    <line x1="0" y1="120" x2="320" y2="120" stroke="#1B2434" stroke-width="1"/>
+    <line x1="106" y1="0" x2="106" y2="180" stroke="#1B2434" stroke-width="1"/>
+    <line x1="214" y1="0" x2="214" y2="180" stroke="#1B2434" stroke-width="1"/>
+    <polygon points="132,64 188,64 188,108 180,116 132,116" fill="none" stroke="#00E5FF" stroke-width="1.6"/>
+    <polygon points="152,78 172,90 152,102" fill="#FF2A7A"/>
+    <text x="160" y="148" text-anchor="middle" fill="#94A3B8" font-family="Consolas,monospace" font-size="12" font-weight="700">${safeLabel}</text>
+  </svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+let cachedDefaultAvatarSvg = "";
+function buildDemoAvatarSvg(accent = "#FF2A7A", accent2 = "#00E5FF") {
+  if (accent === "#FF2A7A" && accent2 === "#00E5FF" && cachedDefaultAvatarSvg) {
+    return cachedDefaultAvatarSvg;
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+    <rect width="64" height="64" fill="#0B101B"/>
+    <polygon points="0,0 64,0 64,4 0,4" fill="${accent}"/>
+    <polygon points="10,14 54,14 54,48 46,56 10,56" fill="#111A2B" stroke="${accent2}" stroke-width="2"/>
+    <polyline points="16,36 24,36 28,24 35,44 40,32 48,32" fill="none" stroke="${accent}" stroke-width="2.6"/>
+    <circle cx="48" cy="32" r="2.6" fill="${accent2}"/>
+  </svg>`;
+  const uri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  if (accent === "#FF2A7A" && accent2 === "#00E5FF") {
+    cachedDefaultAvatarSvg = uri;
+  }
+  return uri;
+}
 
 const THEME_STORAGE_KEY = "bilipulse_theme";
 const ACTIVE_UID_STORAGE_KEY = "bilipulse_active_uid";
@@ -40,12 +97,12 @@ const ACCOUNTS_REFRESH_DEBOUNCE_MS = 3500;
 const FOCUS_SYNC_MIN_GAP_MS = 3000;
 const LEADERBOARD_PAGE_SIZE = 50;
 const DASHBOARD_CHART_MAX_POINTS = 480;
-const DASHBOARD_CACHE_MAX_ENTRIES = 24;
+const DASHBOARD_CACHE_MAX_ENTRIES = 32;
 const CACHE_SOFT_TTL_MS = 180000;
-const ACCOUNT_PREFETCH_DELAY_MS = 85;
+const ACCOUNT_PREFETCH_DELAY_MS = 30;
 const ACCOUNT_SWITCH_LOADING_DELAY_MS = 120;
 const VIDEO_HISTORY_CACHE_MAX_ENTRIES = 64;
-const VIDEO_PREFETCH_DELAY_MS = 120;
+const VIDEO_PREFETCH_DELAY_MS = 45;
 const VIDEO_MODAL_LOADING_DELAY_MS = 95;
 const VIDEO_BENCH_CACHE_FRESH_MS = 60000;
 const VIDEO_BENCH_CACHE_STALE_MS = 180000;
@@ -82,6 +139,11 @@ const state = {
   videoHistoryPrefetchTimer: null,
   videoHistoryPrefetch: null,
   videoBenchPrefetch: null,
+  videoDetailPrefetch: null,
+  idlePrewarmedUids: new Set(),
+  idlePrewarmMultiDone: new Set(),
+  idlePrewarmTimer: null,
+  compareBoardDirty: true,
   snapshotCache: new Map(),
   dashboardCache: new Map(),
   videoHistoryCache: new Map(),
@@ -310,14 +372,25 @@ function buildFetchSignal(userSignal, timeoutMs) {
 
 async function apiFetch(url, options = {}) {
   const { timeoutMs, signal: userSignal, ...fetchOptions } = options;
+  const method = String(fetchOptions.method || "GET").toUpperCase();
+  const isGet = method === "GET";
+  const cachedEtag = isGet ? getCachedEtagEntry(url) : null;
+  const reqHeaders = { ...(fetchOptions.headers || {}) };
+  if (!isGet && !reqHeaders["Content-Type"] && !reqHeaders["content-type"]) {
+    reqHeaders["Content-Type"] = "application/json";
+  }
+  if (cachedEtag && !reqHeaders["If-None-Match"]) {
+    reqHeaders["If-None-Match"] = cachedEtag.etag;
+  }
+
   const signal = buildFetchSignal(userSignal, timeoutMs);
   let resp;
   try {
     resp = await fetch(url, {
       cache: "no-store",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json", ...(fetchOptions.headers || {}) },
       ...fetchOptions,
+      headers: reqHeaders,
       ...(signal ? { signal } : {}),
     });
   } catch (err) {
@@ -330,6 +403,10 @@ async function apiFetch(url, options = {}) {
   const revHeader = Number(resp.headers?.get("X-Data-Revision") || 0);
   if (Number.isFinite(revHeader) && revHeader > state.liveEventRev) {
     state.liveEventRev = revHeader;
+  }
+
+  if (resp.status === 304 && cachedEtag) {
+    return cachedEtag.data;
   }
 
   const text = await resp.text();
@@ -374,6 +451,12 @@ async function apiFetch(url, options = {}) {
     const err = new Error(detail);
     err.status = resp.status;
     throw err;
+  }
+  if (isGet && parsedJson) {
+    const respEtag = resp.headers?.get("ETag");
+    if (respEtag) {
+      setCachedEtagEntry(url, respEtag, data);
+    }
   }
   return data;
 }
@@ -631,9 +714,9 @@ function syncBannersAndDemoControls() {
 function startDemoPulseLoop() {
   stopDemoPulseLoop();
   state.demoTimer = setInterval(() => {
-    if (!state.demoMode || !state.demoLivePulse || document.hidden) return;
-    tickDemoDataset(state);
-    const demoData = getDemoDashboard(state, state.hours);
+    if (!state.demoMode || !state.demoLivePulse || document.hidden || !demoMod) return;
+    demoMod.tickDemoDataset(state);
+    const demoData = demoMod.getDemoDashboard(state, state.hours);
     renderDashboard(demoData, { animateCharts: false, isLiveTick: true });
 
     if (state.modalBvid) {
@@ -663,18 +746,19 @@ function clearRankCaches({ resetLimits = false } = {}) {
   }
 }
 
-function activateDemoMode({ showNotification = true } = {}) {
+async function activateDemoMode({ showNotification = true } = {}) {
   disconnectLiveEventStream();
   cancelPendingOverviewSnapshots();
+  const mod = await ensureDemoModule();
   state.demoMode = true;
   state.demoLivePulse = true;
-  state.demoDataset = createDemoDataset();
+  state.demoDataset = mod.createDemoDataset();
   clearRankCaches({ resetLimits: true });
 
   startDemoPulseLoop();
   syncBannersAndDemoControls();
 
-  const demoData = getDemoDashboard(state, state.hours);
+  const demoData = mod.getDemoDashboard(state, state.hours);
   renderDashboard(demoData, { animateCharts: true, isLiveTick: false });
 
   if (showNotification) {
@@ -845,7 +929,7 @@ function createAccountRowElement(uid) {
     </button>
     <button type="button" class="account-switch-btn" data-account-switch="${escapeHtml(uid)}" aria-current="false">
       <div class="account-avatar-box">
-        <img referrerpolicy="no-referrer" alt="" />
+        <img referrerpolicy="no-referrer" decoding="async" loading="lazy" alt="" />
       </div>
       <div class="account-meta">
         <div class="account-meta-top">
@@ -857,9 +941,21 @@ function createAccountRowElement(uid) {
       </div>
     </button>
   `;
-  const imgEl = row.querySelector(".account-avatar-box img");
-  if (imgEl) {
-    attachCoverFallback(imgEl, "UP");
+  const refs = {
+    handle: row.querySelector(".account-drag-handle"),
+    switchBtn: row.querySelector(".account-switch-btn"),
+    imgEl: row.querySelector(".account-avatar-box img"),
+    nameEl: row.querySelector(".account-meta-name"),
+    demoTagEl: row.querySelector(".account-demo-badge"),
+    dotEl: row.querySelector(".signal-dot"),
+    actionsEl: null,
+    editBtn: null,
+    delBtn: null,
+  };
+  row._refs = refs;
+  row._sig = "";
+  if (refs.imgEl) {
+    attachAvatarFallback(refs.imgEl);
   }
   return row;
 }
@@ -867,13 +963,20 @@ function createAccountRowElement(uid) {
 function updateAccountRowElement(row, acc, { isActive, isDemo, crawlingUid, canReorder }) {
   const uid = String(acc.uid || "");
   const displayName = acc.account_name || `账号 ${uid}`;
-  const avatarSrc = safeUrl(acc.account_face) || buildDemoAvatarSvg();
+  const rawAvatar = safeUrl(acc.account_face);
+  const avatarSrc = resolveAvatarSrc(rawAvatar);
   const dotClass = getAccountDotClass(acc, crawlingUid);
+  const sig = `${uid}|${displayName}|${rawAvatar}|${dotClass}|${isActive ? 1 : 0}|${isDemo ? 1 : 0}|${canReorder ? 1 : 0}|${acc.enabled ? 1 : 0}`;
+  if (row._sig === sig) {
+    return;
+  }
+  row._sig = sig;
 
+  const refs = row._refs || {};
   row.dataset.uid = uid;
   row.classList.toggle("is-active", isActive);
 
-  const handle = row.querySelector(".account-drag-handle");
+  const handle = refs.handle || row.querySelector(".account-drag-handle");
   if (handle) {
     handle.hidden = !canReorder;
     const handleLabel = `调整 ${displayName} 的排序`;
@@ -885,44 +988,54 @@ function updateAccountRowElement(row, acc, { isActive, isDemo, crawlingUid, canR
     }
   }
 
-  const switchBtn = row.querySelector(".account-switch-btn");
+  const switchBtn = refs.switchBtn || row.querySelector(".account-switch-btn");
   if (switchBtn) {
     switchBtn.dataset.accountSwitch = uid;
     switchBtn.setAttribute("aria-current", isActive ? "true" : "false");
   }
 
-  const imgEl = row.querySelector(".account-avatar-box img");
+  const imgEl = refs.imgEl || row.querySelector(".account-avatar-box img");
   if (imgEl && imgEl.dataset.rawSrc !== avatarSrc) {
     imgEl.dataset.rawSrc = avatarSrc;
+    imgEl.dataset.origSrc = rawAvatar ? upgradeBiliHttps(rawAvatar) : "";
+    delete imgEl.dataset.retriedOrig;
     imgEl.src = avatarSrc;
   }
 
-  const nameEl = row.querySelector(".account-meta-name");
+  const nameEl = refs.nameEl || row.querySelector(".account-meta-name");
   if (nameEl && nameEl.textContent !== displayName) {
     nameEl.textContent = displayName;
   }
 
-  const demoTagEl = row.querySelector(".account-demo-badge");
+  const demoTagEl = refs.demoTagEl || row.querySelector(".account-demo-badge");
   if (demoTagEl) {
     demoTagEl.classList.toggle("hidden", !isDemo);
   }
 
-  const dotEl = row.querySelector(".signal-dot");
+  const dotEl = refs.dotEl || row.querySelector(".signal-dot");
   if (dotEl) {
     dotEl.className = `signal-dot ${dotClass}`;
     dotEl.title = acc.enabled ? "监控中" : "已暂停";
   }
 
-  let actionsEl = row.querySelector(".account-row-actions");
+  let actionsEl = refs.actionsEl || row.querySelector(".account-row-actions");
   if (isDemo) {
-    if (actionsEl) actionsEl.remove();
+    if (actionsEl) {
+      actionsEl.remove();
+      refs.actionsEl = null;
+      refs.editBtn = null;
+      refs.delBtn = null;
+    }
   } else {
     if (!actionsEl) {
       actionsEl = createAccountRowActions(uid, displayName);
       row.appendChild(actionsEl);
+      refs.actionsEl = actionsEl;
+      refs.editBtn = actionsEl.querySelector('[data-account-action="edit"]');
+      refs.delBtn = actionsEl.querySelector('[data-account-action="delete"]');
     } else {
-      const editBtn = actionsEl.querySelector('[data-account-action="edit"]');
-      const delBtn = actionsEl.querySelector('[data-account-action="delete"]');
+      const editBtn = refs.editBtn || actionsEl.querySelector('[data-account-action="edit"]');
+      const delBtn = refs.delBtn || actionsEl.querySelector('[data-account-action="delete"]');
       if (editBtn) {
         editBtn.dataset.uid = uid;
         editBtn.title = `配置账号 ${displayName}`;
@@ -943,7 +1056,7 @@ function renderAccountSidebar() {
   if (!listEl) return;
 
   const isDemo = state.demoMode;
-  const accounts = isDemo ? getDemoAccounts(state) : state.accounts || [];
+  const accounts = isDemo ? (demoMod ? demoMod.getDemoAccounts(state) : []) : state.accounts || [];
   const activeUid = isDemo
     ? state.demoDataset?.activeUid || accounts[0]?.uid || ""
     : state.activeUid || state.backendUid || "";
@@ -1163,7 +1276,7 @@ async function persistAccountOrder(listEl, orderedUids) {
   if (!orderedUids || orderedUids.length < 2) return;
 
   if (state.demoMode) {
-    reorderDemoAccounts(state, orderedUids);
+    if (demoMod) demoMod.reorderDemoAccounts(state, orderedUids);
     renderAccountSidebar();
     renderCompareBoard();
     return;
@@ -1747,6 +1860,10 @@ function cancelPendingVideoHistoryPrefetch() {
   if (state.videoBenchPrefetch?.controller) {
     state.videoBenchPrefetch.controller.abort();
   }
+  if (state.videoDetailPrefetch?.controller) {
+    state.videoDetailPrefetch.controller.abort();
+  }
+  state.videoDetailPrefetch = null;
   state.videoBenchPrefetch = null;
 }
 
@@ -1755,13 +1872,18 @@ function renderAccountPill(settings) {
   if (!accountPill) return;
   const s = settings || {};
   if (s.uid) {
-    const faceUrl = safeUrl(s.account_face) || (state.demoMode ? buildDemoAvatarSvg() : "");
+    const rawFace = safeUrl(s.account_face);
+    const faceUrl = rawFace
+      ? resolveAvatarSrc(rawFace)
+      : state.demoMode
+        ? buildDemoAvatarSvg()
+        : "";
     const isPersonalEarningsOwner =
       !state.demoMode && String(s.uid).trim() === PERSONAL_EARNINGS_UID;
     const avatarHtml = faceUrl
       ? isPersonalEarningsOwner
-        ? `<button type="button" class="account-avatar-btn" id="btnOpenPersonalEarnings" aria-label="打开个人收益统计面板" title="点击查看个人收益统计"><img src="${escapeHtml(faceUrl)}" referrerpolicy="no-referrer" alt="" /></button>`
-        : `<img src="${escapeHtml(faceUrl)}" referrerpolicy="no-referrer" alt="" />`
+        ? `<button type="button" class="account-avatar-btn" id="btnOpenPersonalEarnings" aria-label="打开个人收益统计面板" title="点击查看个人收益统计"><img src="${escapeHtml(faceUrl)}" referrerpolicy="no-referrer" decoding="async" fetchpriority="high" alt="" /></button>`
+        : `<img src="${escapeHtml(faceUrl)}" referrerpolicy="no-referrer" decoding="async" fetchpriority="high" alt="" />`
       : "";
     const name = s.account_name || `账号 ${s.uid}`;
     const simChip = state.demoMode ? `<span class="status-chip mono">示例</span>` : "";
@@ -1773,13 +1895,8 @@ function renderAccountPill(settings) {
     `;
     const avImg = accountPill.querySelector("img");
     if (avImg) {
-      avImg.addEventListener(
-        "error",
-        () => {
-          avImg.src = buildDemoAvatarSvg();
-        },
-        { once: true }
-      );
+      avImg.dataset.origSrc = rawFace ? upgradeBiliHttps(rawFace) : "";
+      attachAvatarFallback(avImg);
     }
     const earningsBtn = document.getElementById("btnOpenPersonalEarnings");
     if (earningsBtn) {
@@ -1832,6 +1949,57 @@ function renderOptimisticAccountHeader(targetUid) {
   renderFollowerDailyStats(null);
 }
 
+function prefetchAccountNow(uid, { priority = "high" } = {}) {
+  const targetUid = String(uid || "").trim();
+  if (!targetUid || state.demoMode) return;
+  if (accountDrag.active || accountKb.active) return;
+  if (targetUid === String(state.activeUid || "").trim()) return;
+
+  const latestHours = Math.max(0, Math.round(Number(state.hours) || 0));
+  const freshDash = getCachedDashboardEntry(targetUid);
+  const freshSnaps = getCachedOverviewSnapshots(targetUid, latestHours);
+  if (freshDash?.isFresh && freshSnaps !== null) return;
+
+  if (
+    state.accountPrefetch &&
+    state.accountPrefetch.uid === targetUid &&
+    state.accountPrefetch.hours === latestHours
+  ) {
+    return;
+  }
+
+  if (state.accountPrefetchTimer) {
+    clearTimeout(state.accountPrefetchTimer);
+    state.accountPrefetchTimer = null;
+  }
+  if (state.accountPrefetch?.controller) {
+    state.accountPrefetch.controller.abort();
+  }
+  const controller = new AbortController();
+  const promise = fetchDashboardPayload({
+    uid: targetUid,
+    hours: latestHours,
+    includeAccounts: false,
+    videoLimit: LEADERBOARD_PAGE_SIZE,
+    maxPoints: DASHBOARD_CHART_MAX_POINTS,
+    priority,
+    signal: controller.signal,
+  })
+    .catch(() => null)
+    .finally(() => {
+      if (state.accountPrefetch?.controller === controller) {
+        state.accountPrefetch = null;
+      }
+    });
+
+  state.accountPrefetch = {
+    uid: targetUid,
+    hours: latestHours,
+    controller,
+    promise,
+  };
+}
+
 function scheduleAccountPrefetch(uid) {
   const targetUid = String(uid || "").trim();
   if (!targetUid || state.demoMode) return;
@@ -1858,40 +2026,7 @@ function scheduleAccountPrefetch(uid) {
 
   state.accountPrefetchTimer = setTimeout(() => {
     state.accountPrefetchTimer = null;
-    if (state.demoMode || accountDrag.active || accountKb.active) return;
-    if (targetUid === String(state.activeUid || "").trim()) return;
-
-    const latestHours = Math.max(0, Math.round(Number(state.hours) || 0));
-    const freshDash = getCachedDashboardEntry(targetUid);
-    const freshSnaps = getCachedOverviewSnapshots(targetUid, latestHours);
-    if (freshDash?.isFresh && freshSnaps !== null) return;
-
-    if (state.accountPrefetch?.controller) {
-      state.accountPrefetch.controller.abort();
-    }
-    const controller = new AbortController();
-    const promise = fetchDashboardPayload({
-      uid: targetUid,
-      hours: latestHours,
-      includeAccounts: false,
-      videoLimit: LEADERBOARD_PAGE_SIZE,
-      maxPoints: DASHBOARD_CHART_MAX_POINTS,
-      priority: "low",
-      signal: controller.signal,
-    })
-      .catch(() => null)
-      .finally(() => {
-        if (state.accountPrefetch?.controller === controller) {
-          state.accountPrefetch = null;
-        }
-      });
-
-    state.accountPrefetch = {
-      uid: targetUid,
-      hours: latestHours,
-      controller,
-      promise,
-    };
+    prefetchAccountNow(targetUid, { priority: "low" });
   }, ACCOUNT_PREFETCH_DELAY_MS);
 }
 
@@ -1904,11 +2039,11 @@ async function switchAccount(uid) {
   }
 
   if (state.demoMode) {
-    if (state.demoDataset?.activeUid === targetUid) return;
-    switchDemoAccount(state, targetUid);
+    if (state.demoDataset?.activeUid === targetUid || !demoMod) return;
+    demoMod.switchDemoAccount(state, targetUid);
     clearRankCaches({ resetLimits: true });
     clearChartsInGroup("overview");
-    const demoData = getDemoDashboard(state, state.hours);
+    const demoData = demoMod.getDemoDashboard(state, state.hours);
     renderDashboard(demoData, { animateCharts: true, isLiveTick: false });
     return;
   }
@@ -1953,11 +2088,13 @@ async function switchAccount(uid) {
       animateCharts: false,
       isLiveTick: false,
       syncAccounts: false,
+      instant: true,
     });
+    scheduleIdlePrewarm(targetUid);
 
     if (cached.isFresh) {
       if (freshSnaps === null) {
-        await loadOverviewSnapshots(reqHours, { animateCharts: true, uid: targetUid });
+        await loadOverviewSnapshots(reqHours, { animateCharts: false, uid: targetUid });
       }
       return;
     }
@@ -1983,19 +2120,54 @@ async function switchAccount(uid) {
     includeAccounts: false,
     showLoading: true,
   });
+  scheduleIdlePrewarm(targetUid);
 }
 
-/* ---------- Image Cover Fallback ---------- */
+/* ---------- Bilibili Image Acceleration & Fallback ---------- */
 
-function resolveCoverSrc(pic, fallbackLabel) {
-  const valid = safeUrl(pic);
-  return valid || buildFallbackCoverSvg(fallbackLabel);
+function upgradeBiliHttps(url) {
+  const raw = String(url || "").trim();
+  if (raw.startsWith("http://") && /\.hdslb\.com\//i.test(raw)) {
+    return `https://${raw.slice(7)}`;
+  }
+  return raw;
+}
+
+function optimizeBiliImageUrl(url, { width = 320, height = 200, crop = true } = {}) {
+  const valid = upgradeBiliHttps(safeUrl(url));
+  if (!valid) return "";
+  if (
+    /^https:\/\/[^/]*\.hdslb\.com\/bfs\/(archive|face)\//i.test(valid) &&
+    !valid.includes("@") &&
+    !valid.includes("?") &&
+    /\.(jpg|jpeg|png|webp)$/i.test(valid)
+  ) {
+    const mode = crop ? "_1c" : "";
+    return `${valid}@${width}w_${height}h${mode}.webp`;
+  }
+  return valid;
+}
+
+function resolveCoverSrc(pic, fallbackLabel, { width = 320, height = 200 } = {}) {
+  const optimized = optimizeBiliImageUrl(pic, { width, height, crop: true });
+  return optimized || buildFallbackCoverSvg(fallbackLabel);
+}
+
+function resolveAvatarSrc(faceUrl) {
+  const optimized = optimizeBiliImageUrl(faceUrl, { width: 120, height: 120, crop: true });
+  return optimized || buildDemoAvatarSvg();
 }
 
 function attachCoverFallback(imgEl, fallbackLabel) {
   if (!imgEl || imgEl.dataset.fallbackBound === "1") return;
   imgEl.dataset.fallbackBound = "1";
   imgEl.addEventListener("error", () => {
+    const orig = imgEl.dataset.origSrc || "";
+    if (orig && imgEl.dataset.retriedOrig !== "1" && imgEl.src !== orig) {
+      imgEl.dataset.retriedOrig = "1";
+      imgEl.src = orig;
+      return;
+    }
     const fallbackUri = buildFallbackCoverSvg(fallbackLabel);
     if (imgEl.src !== fallbackUri) {
       imgEl.src = fallbackUri;
@@ -2007,6 +2179,12 @@ function attachAvatarFallback(imgEl) {
   if (!imgEl || imgEl.dataset.fallbackBound === "1") return;
   imgEl.dataset.fallbackBound = "1";
   imgEl.addEventListener("error", () => {
+    const orig = imgEl.dataset.origSrc || "";
+    if (orig && imgEl.dataset.retriedOrig !== "1" && imgEl.src !== orig) {
+      imgEl.dataset.retriedOrig = "1";
+      imgEl.src = orig;
+      return;
+    }
     const fallbackUri = buildDemoAvatarSvg();
     if (imgEl.src !== fallbackUri) {
       imgEl.src = fallbackUri;
@@ -2016,9 +2194,9 @@ function attachAvatarFallback(imgEl) {
 
 /* ---------- Charts ---------- */
 
-const SNAPSHOT_CACHE_MAX_ENTRIES = 64;
+const SNAPSHOT_CACHE_MAX_ENTRIES = 96;
 const SNAPSHOT_LOADING_DELAY_MS = 120;
-const OVERVIEW_SWITCH_ANIM_MS = 280;
+const OVERVIEW_SWITCH_ANIM_MS = 200;
 
 function isAbortError(err) {
   return Boolean(err && (err.name === "AbortError" || err.cause?.name === "AbortError"));
@@ -2041,21 +2219,35 @@ function invalidateUidCache(uid) {
   const cleanUid = String(uid || "").trim();
   if (!cleanUid) return;
   state.uidCacheEpochs.set(cleanUid, (state.uidCacheEpochs.get(cleanUid) || 0) + 1);
+  state.idlePrewarmMultiDone.delete(cleanUid);
+  state.idlePrewarmedUids.delete(cleanUid);
 }
 
 function invalidateAllCaches() {
   state.globalCacheEpoch += 1;
+  state.idlePrewarmMultiDone.clear();
+  state.idlePrewarmedUids.clear();
 }
 
 function clearAllClientCaches() {
   state.snapshotCache.clear();
   state.dashboardCache.clear();
   state.videoHistoryCache.clear();
+  state.launchBenchmarkCache.clear();
   state.uidCacheEpochs.clear();
+  state.idlePrewarmMultiDone.clear();
+  state.idlePrewarmedUids.clear();
   state.globalCacheEpoch += 1;
+  clearCachedEtags();
+  clearBootSnapshot();
+  idbClearAll();
 }
 
-function cacheDashboardData(uid, data, { allVideosLoaded = null } = {}) {
+function cacheDashboardData(
+  uid,
+  data,
+  { allVideosLoaded = null, persist = true } = {}
+) {
   const cleanUid = String(uid || "").trim();
   if (!cleanUid || !data || typeof data !== "object") return;
 
@@ -2101,6 +2293,15 @@ function cacheDashboardData(uid, data, { allVideosLoaded = null } = {}) {
     if (oldestKey === undefined) break;
     state.dashboardCache.delete(oldestKey);
   }
+
+  if (persist && !state.demoMode) {
+    const idbPayload = {
+      ...entry,
+      top_videos: entry.top_videos.slice(0, 80),
+      allVideosLoaded: entry.allVideosLoaded && entry.top_videos.length <= 80,
+    };
+    idbPut(`dash:${cleanUid}`, idbPayload);
+  }
 }
 
 function getCachedDashboardEntry(uid) {
@@ -2114,7 +2315,12 @@ function getCachedDashboardEntry(uid) {
   return { entry, isFresh };
 }
 
-function cacheOverviewSnapshots(uid, hours, snapshots, { downsampled = false } = {}) {
+function cacheOverviewSnapshots(
+  uid,
+  hours,
+  snapshots,
+  { downsampled = false, persist = true } = {}
+) {
   const cleanUid = String(uid || "").trim();
   if (!cleanUid || !Array.isArray(snapshots)) return;
   const normHours = Math.max(0, Math.round(Number(hours) || 0));
@@ -2128,20 +2334,25 @@ function cacheOverviewSnapshots(uid, hours, snapshots, { downsampled = false } =
   }
 
   const cacheKey = `${cleanUid}:${normHours}`;
-  state.snapshotCache.delete(cacheKey);
-  state.snapshotCache.set(cacheKey, {
+  const entry = {
     uid: cleanUid,
     hours: normHours,
     stamp,
     downsampled: Boolean(downsampled),
     snapshots,
     fetchedAtMs: Date.now(),
-  });
+  };
+  state.snapshotCache.delete(cacheKey);
+  state.snapshotCache.set(cacheKey, entry);
 
   while (state.snapshotCache.size > SNAPSHOT_CACHE_MAX_ENTRIES) {
     const oldestKey = state.snapshotCache.keys().next().value;
     if (oldestKey === undefined) break;
     state.snapshotCache.delete(oldestKey);
+  }
+
+  if (persist && !state.demoMode) {
+    idbPut(`snaps:${cleanUid}:${normHours}`, entry);
   }
 }
 
@@ -2406,7 +2617,9 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
   const metricVal = spec.getPrimary(video);
   const ratio = maxMetric > 0 && metricVal > 0 ? Math.min(1, Math.max(0.03, metricVal / maxMetric)) : 0;
   const rankCode = String(rank).padStart(2, "0");
-  const coverSrc = resolveCoverSrc(video.pic, bvid);
+  const rawPic = safeUrl(video.pic);
+  const coverSrc = resolveCoverSrc(rawPic, bvid, { width: 320, height: 200 });
+  const isHighPriority = rank <= 6;
 
   if (!row) {
     row = document.createElement("article");
@@ -2422,7 +2635,7 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
     row.innerHTML = `
       <span class="rank-num mono"></span>
       <div class="rank-thumb">
-        <img src="${escapeHtml(coverSrc)}" referrerpolicy="no-referrer" loading="lazy" alt="${titleEsc}" />
+        <img src="${escapeHtml(coverSrc)}" referrerpolicy="no-referrer" decoding="async" loading="${isHighPriority ? "eager" : "lazy"}"${isHighPriority ? ' fetchpriority="high"' : ""} alt="${titleEsc}" />
       </div>
       <div class="rank-info">
         <div class="rank-info-top">
@@ -2470,10 +2683,44 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
       </div>
     `;
 
-    attachCoverFallback(row.querySelector("img"), bvid);
+    const refs = {
+      numEl: row.querySelector(".rank-num"),
+      imgEl: row.querySelector(".rank-thumb img"),
+      titleEl: row.querySelector(".rank-title"),
+      zonesEl: row.querySelector(".rank-zones"),
+      zoneBadgeEl: row.querySelector(".rank-zone-badge"),
+      zonePrimaryEl: row.querySelector(".rank-zone-primary"),
+      zoneSubEl: row.querySelector(".rank-zone-sub"),
+      subMetricEl: row.querySelector(".rank-sub-metric"),
+      durEl: row.querySelector(".rank-dur"),
+      play7dEl: row.querySelector(".rank-play7d"),
+      play7dValEl: row.querySelector(".rank-play7d-val"),
+      play7dBadgeEl: row.querySelector(".rank-play7d-badge"),
+      coinRateEl: row.querySelector(".rank-rate-coin .rank-rate-val"),
+      coinItemEl: row.querySelector(".rank-rate-coin"),
+      likeRateEl: row.querySelector(".rank-rate-like .rank-rate-val"),
+      likeItemEl: row.querySelector(".rank-rate-like"),
+      heatFill: row.querySelector(".rank-heat-fill"),
+      primaryValEl: row.querySelector(".rank-online-val"),
+    };
+    row._refs = refs;
+    row._sig = "";
+    if (refs.imgEl) {
+      refs.imgEl.dataset.rawSrc = coverSrc;
+      refs.imgEl.dataset.origSrc = rawPic ? upgradeBiliHttps(rawPic) : "";
+      attachCoverFallback(refs.imgEl, bvid);
+    }
     cache.set(bvid, row);
   }
 
+  const ratioKey = ratio.toFixed(4);
+  const sig = `${rank}|${metricVal}|${video.last_online_raw || ""}|${video.play_count || 0}|${video.last_online_count || 0}|${video.like_count || 0}|${video.coin_count || 0}|${video.play_count_7d ?? ""}|${video.play_count_7d_status || ""}|${video.zone_primary || ""}|${video.zone_sub || ""}|${video.title || ""}|${rawPic}|${ratioKey}|${video.cid_count || 1}|${video.duration || 0}`;
+  if (row._sig === sig) {
+    return row;
+  }
+  row._sig = sig;
+
+  const r = row._refs;
   row.dataset.title = video.title || bvid;
   row.setAttribute("aria-label", `查看 ${video.title || bvid} 实时在线历史波形`);
   row.classList.toggle("rank-1", rank === 1);
@@ -2481,65 +2728,55 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
   row.classList.toggle("rank-3", rank === 3);
   row.classList.toggle("is-top", rank <= 3);
 
-  const numEl = row.querySelector(".rank-num");
-  if (numEl) numEl.textContent = rankCode;
+  if (r.numEl) r.numEl.textContent = rankCode;
 
-  const imgEl = row.querySelector(".rank-thumb img");
-  if (imgEl && imgEl.getAttribute("src") !== coverSrc && !imgEl.src.startsWith("data:image/svg+xml")) {
-    imgEl.src = coverSrc;
+  if (r.imgEl && r.imgEl.dataset.rawSrc !== coverSrc) {
+    r.imgEl.dataset.rawSrc = coverSrc;
+    r.imgEl.dataset.origSrc = rawPic ? upgradeBiliHttps(rawPic) : "";
+    delete r.imgEl.dataset.retriedOrig;
+    r.imgEl.src = coverSrc;
   }
 
-  const titleEl = row.querySelector(".rank-title");
-  if (titleEl) {
-    titleEl.textContent = video.title || bvid;
-    titleEl.title = video.title || bvid;
+  if (r.titleEl) {
+    r.titleEl.textContent = video.title || bvid;
+    r.titleEl.title = video.title || bvid;
   }
 
   const zone = formatVideoZone(video);
-  const zonesEl = row.querySelector(".rank-zones");
-  const zoneBadgeEl = row.querySelector(".rank-zone-badge");
-  const zonePrimaryEl = row.querySelector(".rank-zone-primary");
-  const zoneSubEl = row.querySelector(".rank-zone-sub");
-  if (zonesEl) {
-    zonesEl.classList.toggle("hidden", !zone.hasZone);
+  if (r.zonesEl) {
+    r.zonesEl.classList.toggle("hidden", !zone.hasZone);
     if (zone.hasZone) {
-      zonesEl.setAttribute("aria-label", `视频分区 ${zone.fullLabel}`);
+      r.zonesEl.setAttribute("aria-label", `视频分区 ${zone.fullLabel}`);
     }
   }
-  if (zoneBadgeEl) {
-    zoneBadgeEl.title = zone.title;
-    zoneBadgeEl.classList.toggle("has-both", Boolean(zone.primary && zone.sub));
+  if (r.zoneBadgeEl) {
+    r.zoneBadgeEl.title = zone.title;
+    r.zoneBadgeEl.classList.toggle("has-both", Boolean(zone.primary && zone.sub));
   }
-  if (zonePrimaryEl) {
-    zonePrimaryEl.textContent = zone.primary;
-    zonePrimaryEl.classList.toggle("hidden", !zone.primary);
+  if (r.zonePrimaryEl) {
+    r.zonePrimaryEl.textContent = zone.primary;
+    r.zonePrimaryEl.classList.toggle("hidden", !zone.primary);
   }
-  if (zoneSubEl) {
-    zoneSubEl.textContent = zone.sub;
-    zoneSubEl.classList.toggle("hidden", !zone.sub);
+  if (r.zoneSubEl) {
+    r.zoneSubEl.textContent = zone.sub;
+    r.zoneSubEl.classList.toggle("hidden", !zone.sub);
   }
 
-  const subMetricEl = row.querySelector(".rank-sub-metric");
-  if (subMetricEl) subMetricEl.textContent = spec.formatSubMeta(video);
-
-  const durEl = row.querySelector(".rank-dur");
-  if (durEl) durEl.textContent = `${Number(video.cid_count || 1)}集 · ${fmtDuration(video.duration)}`;
+  if (r.subMetricEl) r.subMetricEl.textContent = spec.formatSubMeta(video);
+  if (r.durEl) r.durEl.textContent = `${Number(video.cid_count || 1)}集 · ${fmtDuration(video.duration)}`;
 
   const play7d = formatPlayCount7d(video);
-  const play7dEl = row.querySelector(".rank-play7d");
-  const play7dValEl = row.querySelector(".rank-play7d-val");
-  const play7dBadgeEl = row.querySelector(".rank-play7d-badge");
-  if (play7dEl) {
-    play7dEl.title = play7d.title;
-    play7dEl.classList.toggle("is-tracking", play7d.isTracking);
-    play7dEl.classList.toggle("is-empty", play7d.empty);
+  if (r.play7dEl) {
+    r.play7dEl.title = play7d.title;
+    r.play7dEl.classList.toggle("is-tracking", play7d.isTracking);
+    r.play7dEl.classList.toggle("is-empty", play7d.empty);
   }
-  if (play7dValEl) {
-    play7dValEl.textContent = play7d.text;
-    play7dValEl.classList.toggle("is-empty", play7d.empty);
+  if (r.play7dValEl) {
+    r.play7dValEl.textContent = play7d.text;
+    r.play7dValEl.classList.toggle("is-empty", play7d.empty);
   }
-  if (play7dBadgeEl) {
-    play7dBadgeEl.classList.toggle("hidden", !play7d.isTracking);
+  if (r.play7dBadgeEl) {
+    r.play7dBadgeEl.classList.toggle("hidden", !play7d.isTracking);
   }
 
   const playCountVal = Math.max(0, Number(video.play_count || 0));
@@ -2550,37 +2787,31 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
   const coinRate = formatEngagementRate(coinCountVal, playCountVal, hasStats);
   const likeRate = formatEngagementRate(likeCountVal, playCountVal, hasStats);
 
-  const coinRateEl = row.querySelector(".rank-rate-coin .rank-rate-val");
-  if (coinRateEl) {
-    coinRateEl.textContent = coinRate.text;
-    coinRateEl.classList.toggle("is-empty", coinRate.empty);
+  if (r.coinRateEl) {
+    r.coinRateEl.textContent = coinRate.text;
+    r.coinRateEl.classList.toggle("is-empty", coinRate.empty);
   }
-  const coinItemEl = row.querySelector(".rank-rate-coin");
-  if (coinItemEl) {
-    coinItemEl.title = coinRate.empty
+  if (r.coinItemEl) {
+    r.coinItemEl.title = coinRate.empty
       ? "投币率：暂无统计数据"
       : `投币率 ${coinRate.text}（投币 ${fmtNumber(coinCountVal)} / 播放 ${fmtNumber(playCountVal)}）`;
   }
 
-  const likeRateEl = row.querySelector(".rank-rate-like .rank-rate-val");
-  if (likeRateEl) {
-    likeRateEl.textContent = likeRate.text;
-    likeRateEl.classList.toggle("is-empty", likeRate.empty);
+  if (r.likeRateEl) {
+    r.likeRateEl.textContent = likeRate.text;
+    r.likeRateEl.classList.toggle("is-empty", likeRate.empty);
   }
-  const likeItemEl = row.querySelector(".rank-rate-like");
-  if (likeItemEl) {
-    likeItemEl.title = likeRate.empty
+  if (r.likeItemEl) {
+    r.likeItemEl.title = likeRate.empty
       ? "点赞率：暂无统计数据"
       : `点赞率 ${likeRate.text}（点赞 ${fmtNumber(likeCountVal)} / 播放 ${fmtNumber(playCountVal)}）`;
   }
 
-  const heatFill = row.querySelector(".rank-heat-fill");
-  if (heatFill) {
-    heatFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+  if (r.heatFill) {
+    r.heatFill.style.transform = `scaleX(${ratioKey})`;
   }
 
-  const primaryValEl = row.querySelector(".rank-online-val");
-  if (primaryValEl) primaryValEl.textContent = spec.formatPrimary(metricVal, video);
+  if (r.primaryValEl) r.primaryValEl.textContent = spec.formatPrimary(metricVal, video);
 
   return row;
 }
@@ -2716,7 +2947,7 @@ function createCompareBarItem(uid) {
       <div class="compare-row-identity">
         <span class="compare-rank mono">01</span>
         <div class="compare-avatar">
-          <img referrerpolicy="no-referrer" alt="" />
+          <img referrerpolicy="no-referrer" decoding="async" loading="lazy" alt="" />
         </div>
       </div>
       <div class="compare-row-main">
@@ -2737,9 +2968,21 @@ function createCompareBarItem(uid) {
       </div>
     </button>
   `;
-  const imgEl = li.querySelector(".compare-avatar img");
-  if (imgEl) {
-    attachAvatarFallback(imgEl);
+  const refs = {
+    rowBtn: li.querySelector(".compare-bar-row"),
+    rankEl: li.querySelector(".compare-rank"),
+    imgEl: li.querySelector(".compare-avatar img"),
+    nameEl: li.querySelector(".compare-row-name"),
+    dotEl: li.querySelector(".signal-dot"),
+    tagEl: li.querySelector(".compare-row-tag"),
+    deltaEl: li.querySelector(".compare-row-delta"),
+    valEl: li.querySelector(".compare-row-value"),
+    progressEl: li.querySelector("progress.compare-progress"),
+  };
+  li._refs = refs;
+  li._sig = "";
+  if (refs.imgEl) {
+    attachAvatarFallback(refs.imgEl);
   }
   return li;
 }
@@ -2747,14 +2990,22 @@ function createCompareBarItem(uid) {
 function updateCompareBarItem(li, acc, { rank, axisMax, isActive, isDemo, crawlingUid, spec }) {
   const uid = String(acc.uid || "");
   const displayName = acc.account_name || `账号 ${uid}`;
-  const avatarSrc = safeUrl(acc.account_face) || buildDemoAvatarSvg();
+  const rawAvatar = safeUrl(acc.account_face);
+  const avatarSrc = resolveAvatarSrc(rawAvatar);
   const dotClass = getAccountDotClass(acc, crawlingUid);
   const val = spec.getVal(acc);
   const delta = spec.getDelta(acc);
+  const sig = `${uid}|${rank}|${axisMax}|${isActive ? 1 : 0}|${isDemo ? 1 : 0}|${dotClass}|${val ?? ""}|${delta ?? ""}|${displayName}|${rawAvatar}|${acc.enabled ? 1 : 0}`;
+  if (li._sig === sig) {
+    return;
+  }
+  li._sig = sig;
+
   const deltaInfo = formatCompareDelta(delta);
+  const r = li._refs || {};
 
   li.dataset.uid = uid;
-  const rowBtn = li.querySelector(".compare-bar-row");
+  const rowBtn = r.rowBtn || li.querySelector(".compare-bar-row");
   if (rowBtn) {
     rowBtn.dataset.compareUid = uid;
     rowBtn.classList.toggle("is-active", isActive);
@@ -2765,28 +3016,30 @@ function updateCompareBarItem(li, acc, { rank, axisMax, isActive, isDemo, crawli
     rowBtn.setAttribute("aria-label", `${displayName}，${spec.unitLabel} ${valDesc}，点击查看单账号详情`);
   }
 
-  const rankEl = li.querySelector(".compare-rank");
+  const rankEl = r.rankEl || li.querySelector(".compare-rank");
   if (rankEl) rankEl.textContent = String(rank).padStart(2, "0");
 
-  const imgEl = li.querySelector(".compare-avatar img");
+  const imgEl = r.imgEl || li.querySelector(".compare-avatar img");
   if (imgEl && imgEl.dataset.rawSrc !== avatarSrc) {
     imgEl.dataset.rawSrc = avatarSrc;
+    imgEl.dataset.origSrc = rawAvatar ? upgradeBiliHttps(rawAvatar) : "";
+    delete imgEl.dataset.retriedOrig;
     imgEl.src = avatarSrc;
   }
 
-  const nameEl = li.querySelector(".compare-row-name");
+  const nameEl = r.nameEl || li.querySelector(".compare-row-name");
   if (nameEl && nameEl.textContent !== displayName) {
     nameEl.textContent = displayName;
     nameEl.title = displayName;
   }
 
-  const dotEl = li.querySelector(".signal-dot");
+  const dotEl = r.dotEl || li.querySelector(".signal-dot");
   if (dotEl) {
     dotEl.className = `signal-dot ${dotClass}`;
     dotEl.title = acc.enabled ? "监控中" : "已暂停";
   }
 
-  const tagEl = li.querySelector(".compare-row-tag");
+  const tagEl = r.tagEl || li.querySelector(".compare-row-tag");
   if (tagEl) {
     if (isDemo) {
       tagEl.textContent = "示例";
@@ -2800,7 +3053,7 @@ function updateCompareBarItem(li, acc, { rank, axisMax, isActive, isDemo, crawli
     }
   }
 
-  const deltaEl = li.querySelector(".compare-row-delta");
+  const deltaEl = r.deltaEl || li.querySelector(".compare-row-delta");
   if (deltaEl) {
     if (deltaInfo.text) {
       deltaEl.textContent = deltaInfo.text;
@@ -2811,7 +3064,7 @@ function updateCompareBarItem(li, acc, { rank, axisMax, isActive, isDemo, crawli
     }
   }
 
-  const valEl = li.querySelector(".compare-row-value");
+  const valEl = r.valEl || li.querySelector(".compare-row-value");
   if (valEl) {
     if (val !== null) {
       valEl.textContent = spec.formatVal(val);
@@ -2822,7 +3075,7 @@ function updateCompareBarItem(li, acc, { rank, axisMax, isActive, isDemo, crawli
     }
   }
 
-  const progressEl = li.querySelector("progress.compare-progress");
+  const progressEl = r.progressEl || li.querySelector("progress.compare-progress");
   if (progressEl) {
     progressEl.max = axisMax;
     progressEl.value = val !== null ? Math.min(axisMax, val) : 0;
@@ -2902,9 +3155,9 @@ function renderComparePane(accounts, { activeUid, isDemo, crawlingUid }, spec) {
   reorderChildren(listEl, orderedNodes);
 }
 
-function renderCompareBoard({ stagger = false } = {}) {
+function renderCompareBoard({ stagger = false, force = false } = {}) {
   const isDemo = state.demoMode;
-  const accounts = isDemo ? getDemoAccounts(state) : state.accounts || [];
+  const accounts = isDemo ? (demoMod ? demoMod.getDemoAccounts(state) : []) : state.accounts || [];
   const activeUid = isDemo
     ? state.demoDataset?.activeUid || accounts[0]?.uid || ""
     : state.activeUid || state.backendUid || "";
@@ -2914,6 +3167,13 @@ function renderCompareBoard({ stagger = false } = {}) {
   if (tabCountEl) {
     tabCountEl.textContent = String(accounts.length);
   }
+
+  // Defer DOM work for hidden compare tab until user actually switches to it
+  if (!force && state.activeTab !== "tab-compare") {
+    state.compareBoardDirty = true;
+    return;
+  }
+  state.compareBoardDirty = false;
 
   const totalAccEl = document.getElementById("compareTotalAccounts");
   if (totalAccEl) {
@@ -3189,7 +3449,13 @@ function patchSingleAccountSummary(data) {
 
 function renderDashboard(
   data,
-  { animateCharts = true, animateDuration = 520, isLiveTick = false, syncAccounts = true } = {}
+  {
+    animateCharts = true,
+    animateDuration = 240,
+    isLiveTick = false,
+    syncAccounts = true,
+    instant = false,
+  } = {}
 ) {
   if (!data) return;
   if (data.admin_auth) {
@@ -3215,12 +3481,13 @@ function renderDashboard(
 
   // Unified Card KPIs
   const latest = data.latest;
+  const kpiDur = instant ? 0 : isLiveTick ? 220 : 260;
   const kpiFollowers = document.getElementById("kpiFollowers");
   if (kpiFollowers) {
     if (latest && latest.follower_count !== null && latest.follower_count !== undefined) {
       animateNumber(kpiFollowers, Number(latest.follower_count), {
-        duration: isLiveTick ? 520 : 680,
-        flash: true,
+        duration: kpiDur,
+        flash: !instant,
       });
     } else {
       resetNumericReadout(kpiFollowers, "--");
@@ -3233,17 +3500,25 @@ function renderDashboard(
   if (kpiOnline) {
     if (latest && latest.online_viewers_total !== null && latest.online_viewers_total !== undefined) {
       animateNumber(kpiOnline, Number(latest.online_viewers_total), {
-        duration: isLiveTick ? 520 : 680,
-        flash: true,
+        duration: kpiDur,
+        flash: !instant,
       });
     } else {
       resetNumericReadout(kpiOnline, "--");
     }
   }
 
-  renderOverviewCharts(data, animateCharts, { animateDuration });
+  renderOverviewCharts(data, instant ? false : animateCharts, { animateDuration });
   renderLeaderboards(state.videos);
   renderCompareBoard();
+
+  if (!state.demoMode && !instant && data.settings?.uid) {
+    writeBootSnapshot(
+      data.settings.uid,
+      { ...data, accounts: state.accounts },
+      state.hours
+    );
+  }
 }
 
 /* ---------- Native <dialog id="videoModal"> Centered Multi-Channel Modal ---------- */
@@ -4054,46 +4329,52 @@ function paintModalBenchmarkPayload(payload) {
   });
 }
 
+async function fetchVideoDetailPayload(
+  bvid,
+  hours,
+  { includeBenchmark = true, signal, priority } = {}
+) {
+  const cleanBvid = String(bvid || "").trim();
+  const targetHours = Math.max(0, Math.round(Number(hours) || 0));
+  const maxPoints = getModalMaxPoints(targetHours);
+  const uid = getVideoHistoryCacheUid(cleanBvid);
+  const params = new URLSearchParams({
+    hours: String(targetHours),
+    max_points: String(maxPoints),
+    include_benchmark: includeBenchmark ? "true" : "false",
+  });
+  const fetchOptions = { timeoutMs: 15000 };
+  if (signal) fetchOptions.signal = signal;
+  if (priority) fetchOptions.priority = priority;
+  const res = await apiFetch(
+    `/api/videos/${encodeURIComponent(cleanBvid)}/detail?${params.toString()}`,
+    fetchOptions
+  );
+  const history = Array.isArray(res?.history) ? res.history : [];
+  const downsampled = Boolean(res?.downsampled);
+  const histEntry = cacheVideoHistory(cleanBvid, targetHours, history, { downsampled, uid });
+  const benchmark = res?.benchmark || null;
+  if (benchmark) {
+    const benchKey = `bench::${cleanBvid}::auto`;
+    state.launchBenchmarkCache.set(benchKey, {
+      payload: benchmark,
+      fetchedAt: Date.now(),
+      stamp: getUidCacheStamp(benchmark.uid || uid),
+    });
+    if (state.launchBenchmarkCache.size > 64) {
+      const oldestKey = state.launchBenchmarkCache.keys().next().value;
+      if (oldestKey !== undefined) state.launchBenchmarkCache.delete(oldestKey);
+    }
+  }
+  return { histEntry, benchmark };
+}
+
 function prefetchVideoOnPointerDown(bvid) {
   const cleanBvid = String(bvid || "").trim();
   if (!cleanBvid || state.demoMode || state.modalBvid === cleanBvid) return;
 
   const targetHours = Math.max(0, Math.round(Number(state.hours ?? 24)));
   const cachedHist = getCachedVideoHistory(cleanBvid, targetHours);
-  if (
-    !cachedHist?.isFresh &&
-    !(
-      state.videoHistoryPrefetch &&
-      state.videoHistoryPrefetch.bvid === cleanBvid &&
-      state.videoHistoryPrefetch.hours === targetHours
-    )
-  ) {
-    if (state.videoHistoryPrefetchTimer) {
-      clearTimeout(state.videoHistoryPrefetchTimer);
-      state.videoHistoryPrefetchTimer = null;
-    }
-    if (state.videoHistoryPrefetch?.controller) {
-      state.videoHistoryPrefetch.controller.abort();
-    }
-    const histController = new AbortController();
-    const histPromise = fetchVideoHistoryPayload(cleanBvid, targetHours, {
-      priority: "high",
-      signal: histController.signal,
-    })
-      .catch(() => null)
-      .finally(() => {
-        if (state.videoHistoryPrefetch?.controller === histController) {
-          state.videoHistoryPrefetch = null;
-        }
-      });
-    state.videoHistoryPrefetch = {
-      bvid: cleanBvid,
-      hours: targetHours,
-      controller: histController,
-      promise: histPromise,
-    };
-  }
-
   const uid = getVideoHistoryCacheUid(cleanBvid);
   const stamp = getUidCacheStamp(uid);
   const benchKey = `bench::${cleanBvid}::auto`;
@@ -4102,49 +4383,53 @@ function prefetchVideoOnPointerDown(bvid) {
     Boolean(cachedBench) &&
     cachedBench.stamp === stamp &&
     Date.now() - cachedBench.fetchedAt < VIDEO_BENCH_CACHE_FRESH_MS;
+
+  if (cachedHist?.isFresh && benchFresh) return;
+
   if (
-    !benchFresh &&
-    !(
-      state.videoBenchPrefetch &&
-      state.videoBenchPrefetch.bvid === cleanBvid &&
-      state.videoBenchPrefetch.hours === null
-    )
+    state.videoDetailPrefetch &&
+    state.videoDetailPrefetch.bvid === cleanBvid &&
+    state.videoDetailPrefetch.hours === targetHours
   ) {
-    if (state.videoBenchPrefetch?.controller) {
-      state.videoBenchPrefetch.controller.abort();
-    }
-    const benchController = new AbortController();
-    const benchPromise = apiFetch(`/api/videos/${encodeURIComponent(cleanBvid)}/launch-benchmark`, {
-      signal: benchController.signal,
-      timeoutMs: 15000,
-    })
-      .then((payload) => {
-        if (payload) {
-          state.launchBenchmarkCache.set(benchKey, {
-            payload,
-            fetchedAt: Date.now(),
-            stamp: getUidCacheStamp(payload.uid || uid),
-          });
-          if (state.launchBenchmarkCache.size > 64) {
-            const oldestKey = state.launchBenchmarkCache.keys().next().value;
-            if (oldestKey !== undefined) state.launchBenchmarkCache.delete(oldestKey);
-          }
-        }
-        return payload;
-      })
-      .catch(() => null)
-      .finally(() => {
-        if (state.videoBenchPrefetch?.controller === benchController) {
-          state.videoBenchPrefetch = null;
-        }
-      });
-    state.videoBenchPrefetch = {
-      bvid: cleanBvid,
-      hours: null,
-      controller: benchController,
-      promise: benchPromise,
-    };
+    return;
   }
+
+  if (state.videoHistoryPrefetchTimer) {
+    clearTimeout(state.videoHistoryPrefetchTimer);
+    state.videoHistoryPrefetchTimer = null;
+  }
+  if (state.videoHistoryPrefetch?.controller) {
+    state.videoHistoryPrefetch.controller.abort();
+    state.videoHistoryPrefetch = null;
+  }
+  if (state.videoBenchPrefetch?.controller) {
+    state.videoBenchPrefetch.controller.abort();
+    state.videoBenchPrefetch = null;
+  }
+  if (state.videoDetailPrefetch?.controller) {
+    state.videoDetailPrefetch.controller.abort();
+    state.videoDetailPrefetch = null;
+  }
+
+  const controller = new AbortController();
+  const promise = fetchVideoDetailPayload(cleanBvid, targetHours, {
+    includeBenchmark: !benchFresh,
+    priority: "high",
+    signal: controller.signal,
+  })
+    .catch(() => null)
+    .finally(() => {
+      if (state.videoDetailPrefetch?.controller === controller) {
+        state.videoDetailPrefetch = null;
+      }
+    });
+
+  state.videoDetailPrefetch = {
+    bvid: cleanBvid,
+    hours: targetHours,
+    controller,
+    promise,
+  };
 }
 
 async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } = {}) {
@@ -4158,7 +4443,7 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
   }
 
   if (state.demoMode) {
-    const payload = getDemoVideoLaunchBenchmark(state, bvid, hours);
+    const payload = demoMod ? demoMod.getDemoVideoLaunchBenchmark(state, bvid, hours) : null;
     if (state.modalBvid !== bvid || reqId !== state.modalBenchReqSeq) return;
     if (payload) {
       requestAnimationFrame(() => {
@@ -4265,7 +4550,8 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
 }
 
 function refreshOpenDemoModal(bvid) {
-  const history = getDemoVideoHistory(state, bvid, {
+  if (!demoMod) return;
+  const history = demoMod.getDemoVideoHistory(state, bvid, {
     hours: state.modalHours,
     maxPoints: getModalMaxPoints(state.modalHours),
   });
@@ -4273,7 +4559,7 @@ function refreshOpenDemoModal(bvid) {
   state.modalPoints = series;
   updateModalStatsFromVideoAndPoints(bvid, series);
   renderModalCharts(series, false);
-  const bench = getDemoVideoLaunchBenchmark(state, bvid, state.modalBenchHours);
+  const bench = demoMod.getDemoVideoLaunchBenchmark(state, bvid, state.modalBenchHours);
   if (bench) {
     paintModalBenchmarkPayload(bench);
   }
@@ -4293,7 +4579,8 @@ async function loadVideoModalSeries(bvid, hours, { animate = true, silent = fals
   }
 
   if (state.demoMode) {
-    const history = getDemoVideoHistory(state, bvid, {
+    if (!demoMod) return;
+    const history = demoMod.getDemoVideoHistory(state, bvid, {
       hours: targetHours,
       maxPoints: getModalMaxPoints(targetHours),
     });
@@ -4444,7 +4731,10 @@ async function openVideoModal(bvid, fallbackTitle = "") {
     linkEl.href = `https://www.bilibili.com/video/${encodeURIComponent(bvid)}`;
   }
   if (coverWrap && coverImg) {
-    coverImg.src = resolveCoverSrc(video?.pic, bvid);
+    const rawPic = safeUrl(video?.pic);
+    coverImg.dataset.origSrc = rawPic ? upgradeBiliHttps(rawPic) : "";
+    delete coverImg.dataset.retriedOrig;
+    coverImg.src = resolveCoverSrc(rawPic, bvid, { width: 480, height: 300 });
     attachCoverFallback(coverImg, bvid);
     coverWrap.classList.remove("hidden");
   }
@@ -4465,10 +4755,159 @@ async function openVideoModal(bvid, fallbackTitle = "") {
 
   syncModalRangeControls({ immediate: true });
   requestAnimationFrame(() => syncModalRangeControls({ immediate: true }));
-  await Promise.all([
-    loadVideoModalSeries(bvid, state.modalHours, { animate: true }),
-    loadVideoLaunchBenchmark(bvid, null, { silent: false }),
-  ]);
+
+  if (state.demoMode) {
+    await Promise.all([
+      loadVideoModalSeries(bvid, state.modalHours, { animate: true }),
+      loadVideoLaunchBenchmark(bvid, null, { silent: false }),
+    ]);
+    return;
+  }
+
+  // Fast 1-RTT combined detail path (reuses pointerdown detail prefetch if matching)
+  const targetHours = Math.max(0, Math.round(Number(state.modalHours ?? 24)));
+  const cachedHist = getCachedVideoHistory(bvid, targetHours, { allowStale: true });
+  const uid = getVideoHistoryCacheUid(bvid);
+  const currentStamp = getUidCacheStamp(uid);
+  const benchKey = `bench::${bvid}::auto`;
+  const cachedBench = state.launchBenchmarkCache.get(benchKey);
+  const nowMs = Date.now();
+  const benchFresh =
+    Boolean(cachedBench) &&
+    cachedBench.stamp === currentStamp &&
+    nowMs - cachedBench.fetchedAt < VIDEO_BENCH_CACHE_FRESH_MS;
+
+  if (cachedHist?.isFresh && benchFresh) {
+    state.modalPoints = cachedHist.series;
+    updateModalStatsFromVideoAndPoints(bvid, cachedHist.series);
+    requestAnimationFrame(() => {
+      if (state.modalBvid === bvid) {
+        renderModalCharts(cachedHist.series, false);
+        paintModalBenchmarkPayload(cachedBench.payload);
+      }
+    });
+    return;
+  }
+
+  // Paint any available stale cache immediately while revalidating in 1 single HTTP request
+  let paintedHist = false;
+  if (cachedHist) {
+    paintedHist = true;
+    state.modalPoints = cachedHist.series;
+    updateModalStatsFromVideoAndPoints(bvid, cachedHist.series);
+    requestAnimationFrame(() => {
+      if (state.modalBvid === bvid) renderModalCharts(cachedHist.series, false);
+    });
+  }
+  let paintedBench = false;
+  if (cachedBench && nowMs - cachedBench.fetchedAt < VIDEO_BENCH_CACHE_STALE_MS) {
+    paintedBench = true;
+    requestAnimationFrame(() => {
+      if (state.modalBvid === bvid) paintModalBenchmarkPayload(cachedBench.payload);
+    });
+  }
+
+  const histReqId = ++state.modalReqSeq;
+  const benchReqId = ++state.modalBenchReqSeq;
+  clearModalLoadingTimer();
+  if (state.modalAbortController) {
+    state.modalAbortController.abort();
+    state.modalAbortController = null;
+  }
+  if (state.modalBenchAbortController) {
+    state.modalBenchAbortController.abort();
+    state.modalBenchAbortController = null;
+  }
+
+  if (!paintedHist) {
+    clearChartsInGroup("video-modal");
+    state.modalLoadingTimer = setTimeout(() => {
+      state.modalLoadingTimer = null;
+      if (state.modalBvid === bvid && histReqId === state.modalReqSeq) {
+        setModalChartsPlaceholder("正在拉取视频趋势与每小时增量采样序列...");
+      }
+    }, VIDEO_MODAL_LOADING_DELAY_MS);
+  }
+  if (!paintedBench) {
+    const benchChartEl = document.getElementById("modalBenchmarkChart");
+    if (benchChartEl) {
+      clearLaunchBenchmarkChart(benchChartEl);
+      benchChartEl.innerHTML = '<div class="chart-empty mono">正在计算同龄起量对标位置…</div>';
+    }
+  }
+
+  let reusedDetail = null;
+  if (
+    state.videoDetailPrefetch &&
+    state.videoDetailPrefetch.bvid === bvid &&
+    state.videoDetailPrefetch.hours === targetHours
+  ) {
+    reusedDetail = state.videoDetailPrefetch;
+    state.videoDetailPrefetch = null;
+  } else if (state.videoDetailPrefetch) {
+    state.videoDetailPrefetch.controller?.abort();
+    state.videoDetailPrefetch = null;
+  }
+
+  const controller = reusedDetail ? reusedDetail.controller : new AbortController();
+  state.modalAbortController = controller;
+  state.modalBenchAbortController = controller;
+
+  try {
+    let detail = reusedDetail ? await reusedDetail.promise : null;
+    if (!detail && !controller.signal.aborted) {
+      const retryController = new AbortController();
+      state.modalAbortController = retryController;
+      state.modalBenchAbortController = retryController;
+      detail = await fetchVideoDetailPayload(bvid, targetHours, {
+        includeBenchmark: !benchFresh,
+        signal: retryController.signal,
+      });
+    }
+    if (state.modalBvid !== bvid) return;
+    clearModalLoadingTimer();
+    if (detail && histReqId === state.modalReqSeq) {
+      const series = detail.histEntry?.series || buildModalSeriesFromHistory([]);
+      state.modalPoints = series;
+      updateModalStatsFromVideoAndPoints(bvid, series);
+      requestAnimationFrame(() => {
+        if (state.modalBvid === bvid && histReqId === state.modalReqSeq) {
+          renderModalCharts(series, !paintedHist);
+        }
+      });
+    }
+    if (detail?.benchmark && benchReqId === state.modalBenchReqSeq) {
+      requestAnimationFrame(() => {
+        if (state.modalBvid === bvid && benchReqId === state.modalBenchReqSeq) {
+          paintModalBenchmarkPayload(detail.benchmark);
+        }
+      });
+    } else if (!benchFresh && !paintedBench && benchReqId === state.modalBenchReqSeq) {
+      const benchChartEl = document.getElementById("modalBenchmarkChart");
+      if (benchChartEl) {
+        benchChartEl.innerHTML = '<div class="chart-empty mono">暂无同龄起量对标数据</div>';
+      }
+    }
+  } catch (err) {
+    clearModalLoadingTimer();
+    if (isAbortError(err)) return;
+    if (!paintedHist && state.modalBvid === bvid && histReqId === state.modalReqSeq) {
+      setModalChartsPlaceholder(`波形拉取失败: ${err.message}`);
+    }
+    if (!paintedBench && state.modalBvid === bvid && benchReqId === state.modalBenchReqSeq) {
+      const benchChartEl = document.getElementById("modalBenchmarkChart");
+      if (benchChartEl) {
+        benchChartEl.innerHTML = `<div class="chart-empty mono">起量对标加载失败: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+  } finally {
+    if (state.modalAbortController === controller) {
+      state.modalAbortController = null;
+    }
+    if (state.modalBenchAbortController === controller) {
+      state.modalBenchAbortController = null;
+    }
+  }
 }
 
 function closeVideoModal() {
@@ -5958,7 +6397,8 @@ async function loadOverviewSnapshots(
 
   if (state.demoMode) {
     cancelPendingOverviewSnapshots();
-    const demoData = getDemoDashboard(state, targetHours);
+    if (!demoMod) return [];
+    const demoData = demoMod.getDemoDashboard(state, targetHours);
     if (state.dashboard) {
       state.dashboard = {
         ...state.dashboard,
@@ -6064,7 +6504,8 @@ async function loadDashboard({
   showLoading = false,
 } = {}) {
   if (state.demoMode) {
-    const demoData = getDemoDashboard(state, state.hours);
+    if (!demoMod) return null;
+    const demoData = demoMod.getDemoDashboard(state, state.hours);
     renderDashboard(demoData, { animateCharts, animateDuration, isLiveTick: false });
     return demoData;
   }
@@ -6817,6 +7258,13 @@ function bindEvents(settingsValidator, accountValidator, zoneLookupValidator) {
       scheduleAccountPrefetch(switchBtn.dataset.accountSwitch);
     }
   });
+  accountRailListEl?.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0 || ev.target.closest(".account-drag-handle, [data-account-action]")) return;
+    const switchBtn = ev.target.closest("[data-account-switch]");
+    if (switchBtn?.dataset.accountSwitch) {
+      prefetchAccountNow(switchBtn.dataset.accountSwitch, { priority: "high" });
+    }
+  });
   accountRailListEl?.addEventListener("focusin", (ev) => {
     const switchBtn = ev.target.closest("[data-account-switch]");
     if (switchBtn?.dataset.accountSwitch) {
@@ -7445,6 +7893,176 @@ function bindEvents(settingsValidator, accountValidator, zoneLookupValidator) {
   });
 }
 
+/* ---------- Persistent Cache Hydration & Smart Idle Prewarming ---------- */
+
+async function hydrateCachesFromIndexedDB() {
+  try {
+    const rows = await idbGetAllRecent();
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    for (const row of rows) {
+      const k = String(row.k || "");
+      const v = row.v;
+      if (!v || typeof v !== "object") continue;
+      if (k.startsWith("dash:")) {
+        const uid = k.slice(5);
+        if (uid && !state.dashboardCache.has(uid)) {
+          // Mark hydrated entries with fetchedAtMs preserved (or stale if old) so UI paints instantaneously & revalidates smoothly
+          state.dashboardCache.set(uid, {
+            ...v,
+            uid,
+            stamp: v.stamp || getUidCacheStamp(uid),
+            fetchedAtMs: Number(v.fetchedAtMs || row.t || 0),
+          });
+        }
+      } else if (k.startsWith("snaps:")) {
+        const parts = k.split(":");
+        const uid = parts[1] || "";
+        const hours = Number(parts[2] || 0);
+        const mapKey = `${uid}:${hours}`;
+        if (uid && Array.isArray(v.snapshots) && !state.snapshotCache.has(mapKey)) {
+          state.snapshotCache.set(mapKey, {
+            ...v,
+            uid,
+            hours,
+            stamp: v.stamp || getUidCacheStamp(uid),
+            fetchedAtMs: Number(v.fetchedAtMs || row.t || 0),
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore IDB hydration failures cleanly
+  }
+}
+
+function scheduleIdlePrewarm(activeUid) {
+  if (state.demoMode || document.hidden) return;
+  if (navigator.connection?.saveData) return;
+  const cleanUid = String(activeUid || state.activeUid || state.backendUid || "").trim();
+  if (!cleanUid) return;
+
+  if (state.idlePrewarmTimer) {
+    clearTimeout(state.idlePrewarmTimer);
+    state.idlePrewarmTimer = null;
+  }
+
+  const runWarm = async () => {
+    if (state.demoMode || document.hidden) return;
+    const currentUid = String(state.activeUid || state.backendUid || cleanUid).trim();
+    if (!currentUid) return;
+
+    // 1) Prewarm all time-window snapshots (7d, 30d, all) for active account in 1 single RTT
+    if (!state.idlePrewarmMultiDone.has(currentUid)) {
+      const missingWindows = [168, 720, 0].filter(
+        (h) => getCachedOverviewSnapshots(currentUid, h) === null
+      );
+      if (missingWindows.length > 0) {
+        state.idlePrewarmMultiDone.add(currentUid);
+        try {
+          const qs = new URLSearchParams({
+            uid: currentUid,
+            hours: missingWindows.join(","),
+            max_points: String(DASHBOARD_CHART_MAX_POINTS),
+          });
+          const res = await apiFetch(`/api/snapshots/multi?${qs.toString()}`, {
+            timeoutMs: 20000,
+            priority: "low",
+          });
+          const windows = res?.windows || {};
+          const idbBatch = [];
+          for (const [hKey, item] of Object.entries(windows)) {
+            const hNum = Math.max(0, Math.round(Number(hKey) || 0));
+            const snaps = Array.isArray(item?.snapshots) ? item.snapshots : [];
+            cacheOverviewSnapshots(currentUid, hNum, snaps, {
+              downsampled: Boolean(item?.downsampled),
+              persist: false,
+            });
+            const entry = state.snapshotCache.get(`${currentUid}:${hNum}`);
+            if (entry) idbBatch.push([`snaps:${currentUid}:${hNum}`, entry]);
+          }
+          if (idbBatch.length > 0) idbPutMany(idbBatch);
+        } catch {
+          state.idlePrewarmMultiDone.delete(currentUid);
+        }
+      } else {
+        state.idlePrewarmMultiDone.add(currentUid);
+      }
+    }
+
+    if (state.demoMode || document.hidden) return;
+
+    // 2) Prewarm all other monitored accounts in polite chunks of 8 via /api/dashboard/batch
+    const targetHours = Math.max(0, Math.round(Number(state.hours) || 24));
+    const otherUids = (state.accounts || [])
+      .map((a) => String(a.uid || "").trim())
+      .filter((u) => {
+        if (!u || u === currentUid || state.idlePrewarmedUids.has(u)) return false;
+        const cached = getCachedDashboardEntry(u);
+        const cachedSnaps = getCachedOverviewSnapshots(u, targetHours);
+        return !(cached?.isFresh && cachedSnaps !== null);
+      });
+
+    const CHUNK_SIZE = 8;
+    for (let i = 0; i < otherUids.length; i += CHUNK_SIZE) {
+      if (state.demoMode || document.hidden) break;
+      const chunk = otherUids.slice(i, i + CHUNK_SIZE);
+      chunk.forEach((u) => state.idlePrewarmedUids.add(u));
+      try {
+        const qs = new URLSearchParams({
+          uids: chunk.join(","),
+          hours: String(targetHours),
+          max_points: "320",
+          video_limit: String(LEADERBOARD_PAGE_SIZE),
+        });
+        const res = await apiFetch(`/api/dashboard/batch?${qs.toString()}`, {
+          timeoutMs: 25000,
+          priority: "low",
+        });
+        const dashboards = res?.dashboards || {};
+        const idbBatch = [];
+        for (const [u, d] of Object.entries(dashboards)) {
+          if (!d || typeof d !== "object") continue;
+          cacheDashboardData(u, d, { persist: false });
+          const dashEntry = state.dashboardCache.get(u);
+          if (dashEntry) {
+            idbBatch.push([
+              `dash:${u}`,
+              {
+                ...dashEntry,
+                top_videos: (dashEntry.top_videos || []).slice(0, 80),
+                allVideosLoaded:
+                  dashEntry.allVideosLoaded && (dashEntry.top_videos || []).length <= 80,
+              },
+            ]);
+          }
+          const snaps = Array.isArray(d.snapshots) ? d.snapshots : [];
+          cacheOverviewSnapshots(u, targetHours, snaps, {
+            downsampled: Boolean(d.snapshots_downsampled),
+            persist: false,
+          });
+          const snapEntry = state.snapshotCache.get(`${u}:${targetHours}`);
+          if (snapEntry) idbBatch.push([`snaps:${u}:${targetHours}`, snapEntry]);
+        }
+        if (idbBatch.length > 0) idbPutMany(idbBatch);
+      } catch {
+        chunk.forEach((u) => state.idlePrewarmedUids.delete(u));
+        break;
+      }
+    }
+  };
+
+  state.idlePrewarmTimer = setTimeout(() => {
+    state.idlePrewarmTimer = null;
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(() => {
+        runWarm().catch(() => {});
+      }, { timeout: 1500 });
+    } else {
+      runWarm().catch(() => {});
+    }
+  }, 260);
+}
+
 /* ---------- Application Boot ---------- */
 
 async function init() {
@@ -7460,50 +8078,107 @@ async function init() {
   syncSlidingIndicators({ immediate: true });
   requestAnimationFrame(() => {
     syncSlidingIndicators({ immediate: true });
-    const overviewPanel = document.getElementById("tab-overview");
-    if (overviewPanel) staggerEnter(overviewPanel);
   });
   if (document.fonts && typeof document.fonts.ready?.then === "function") {
     document.fonts.ready.then(() => syncSlidingIndicators({ immediate: true })).catch(() => {});
   }
 
-  // Fetch initial backend state (prefer user's last viewed account; first-time visitors get sort_order #1)
+  // 1) Synchronous instant boot hydration from localStorage (<15ms first paint, 0ms network wait!)
   const storedUid = getStoredActiveUid();
-  let initialData = null;
-  const initHours = Math.max(0, Math.round(Number(state.hours) || 0));
-  try {
-    initialData = await fetchDashboardPayload({
-      uid: storedUid,
-      hours: initHours,
-      includeAccounts: true,
-      videoLimit: LEADERBOARD_PAGE_SIZE,
-      maxPoints: DASHBOARD_CHART_MAX_POINTS,
+  let hydratedFromBoot = false;
+  const bootSnap = readBootSnapshot(storedUid);
+  if (bootSnap?.dashboard?.settings?.uid) {
+    const bootData = bootSnap.dashboard;
+    const bootUid = String(bootData.settings.uid).trim();
+    state.backendSettings = bootData.settings;
+    state.backendUid = bootUid;
+    state.activeUid = bootUid;
+    if (bootData.admin_auth) {
+      syncAdminAuthState(bootData.admin_auth);
+    }
+    syncAccountsFromDashboard(bootData);
+    populateSettingsForm(bootData.settings);
+    renderDashboard(bootData, {
+      animateCharts: false,
+      isLiveTick: false,
+      instant: true,
     });
-    state.lastDashboardSyncMs = Date.now();
-  } catch (err) {
-    showToast(`后端连接异常，已启动本地示例数据: ${err.message}`, "warn");
+    hydratedFromBoot = true;
   }
 
-  syncAccountsFromDashboard(initialData);
-  if (initialData?.admin_auth) {
-    syncAdminAuthState(initialData.admin_auth);
+  // 2) Load multi-account / multi-window IndexedDB cache in parallel with network fetch
+  const idbHydratePromise = hydrateCachesFromIndexedDB();
+
+  // 3) Consume early <head> parallel fetch (already in flight while CSS/JS loaded!) or fetch fresh
+  let initialData = null;
+  const initHours = Math.max(0, Math.round(Number(state.hours) || 0));
+  const early = window.__biliEarlyBootstrap;
+  window.__biliEarlyBootstrap = null;
+  try {
+    if (early && early.hours === initHours && early.uid === storedUid && early.promise) {
+      const earlyRes = await early.promise;
+      if (earlyRes?.data) {
+        initialData = earlyRes.data;
+        if (earlyRes.rev > state.liveEventRev) {
+          state.liveEventRev = earlyRes.rev;
+        }
+        if (earlyRes.etag && earlyRes.url) {
+          setCachedEtagEntry(earlyRes.url, earlyRes.etag, initialData);
+        }
+        const resolvedEarlyUid = String(initialData?.settings?.uid || storedUid || "").trim();
+        if (resolvedEarlyUid) {
+          cacheDashboardData(resolvedEarlyUid, initialData);
+          cacheOverviewSnapshots(
+            resolvedEarlyUid,
+            initHours,
+            Array.isArray(initialData.snapshots) ? initialData.snapshots : [],
+            { downsampled: Boolean(initialData.snapshots_downsampled) }
+          );
+        }
+      }
+    }
+    if (!initialData) {
+      initialData = await fetchDashboardPayload({
+        uid: storedUid,
+        hours: initHours,
+        includeAccounts: true,
+        videoLimit: LEADERBOARD_PAGE_SIZE,
+        maxPoints: DASHBOARD_CHART_MAX_POINTS,
+      });
+    }
+    state.lastDashboardSyncMs = Date.now();
+  } catch (err) {
+    if (!hydratedFromBoot) {
+      showToast(`后端连接异常，已启动本地示例数据: ${err.message}`, "warn");
+    }
   }
-  if (initialData?.settings) {
-    populateSettingsForm(initialData.settings);
-    const resolvedInitUid = String(initialData.settings.uid || "").trim();
-    if (storedUid && resolvedInitUid !== storedUid) {
-      // Cached account was removed on server; clear stale preference so default #1 applies
-      setStoredActiveUid("");
+
+  if (initialData) {
+    syncAccountsFromDashboard(initialData);
+    if (initialData.admin_auth) {
+      syncAdminAuthState(initialData.admin_auth);
+    }
+    if (initialData.settings) {
+      populateSettingsForm(initialData.settings);
+      const resolvedInitUid = String(initialData.settings.uid || "").trim();
+      if (storedUid && resolvedInitUid !== storedUid) {
+        setStoredActiveUid("");
+      }
     }
   }
 
   if (!state.backendUid) {
-    activateDemoMode({ showNotification: false });
+    await activateDemoMode({ showNotification: false });
   } else if (initialData) {
-    renderDashboard(initialData, { animateCharts: true, isLiveTick: false });
+    renderDashboard(initialData, {
+      animateCharts: !hydratedFromBoot,
+      animateDuration: 220,
+      isLiveTick: false,
+    });
     if (Number(state.hours) !== initHours) {
-      loadOverviewSnapshots(state.hours, { animateCharts: true, uid: state.backendUid });
+      loadOverviewSnapshots(state.hours, { animateCharts: false, uid: state.backendUid });
     }
+    idbHydratePromise.then(() => scheduleIdlePrewarm(state.backendUid));
   }
 
   bindLiveSyncLifecycle();

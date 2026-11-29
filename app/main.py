@@ -1,10 +1,14 @@
+import hashlib
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.auth import AdminVerifyRateLimiter
 from app.bilibili.collectors import CrawlService
@@ -37,6 +41,58 @@ _FAVICON_SVG = (
 )
 
 
+class _StaticCacheHeadersMiddleware(BaseHTTPMiddleware):
+    """Attach aggressive immutable caching to versioned /static/*?v=... assets."""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/static/") and response.status_code == 200:
+            if "cache-control" not in response.headers:
+                if request.query_params.get("v"):
+                    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+                else:
+                    response.headers["Cache-Control"] = "public, max-age=3600"
+        return response
+
+
+class _MemoryFileCache:
+    """In-memory mtime-validated static file cache to avoid repeated disk I/O on low-RAM hosts."""
+
+    def __init__(self, path: Path, media_type: str) -> None:
+        self._path = path
+        self._media_type = media_type
+        self._mtime_ns: int = -1
+        self._size: int = -1
+        self._content: bytes = b""
+        self._etag: str = ""
+
+    def load(self) -> tuple[bytes, str]:
+        stat = self._path.stat()
+        if stat.st_mtime_ns != self._mtime_ns or stat.st_size != self._size:
+            data = self._path.read_bytes()
+            digest = hashlib.blake2b(data, digest_size=12).hexdigest()
+            self._content = data
+            self._etag = f'W/"{digest}"'
+            self._mtime_ns = stat.st_mtime_ns
+            self._size = stat.st_size
+        return self._content, self._etag
+
+    def build_response(self, request: Request, *, extra_headers: Optional[dict[str, str]] = None) -> Response:
+        content, etag = self.load()
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "no-cache",
+            "Vary": "Accept-Encoding",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        inm = request.headers.get("if-none-match", "")
+        if inm and (inm.strip() == etag or etag in [p.strip() for p in inm.split(",")]):
+            return Response(status_code=304, headers=headers)
+        return Response(content=content, media_type=self._media_type, headers=headers)
+
+
 def create_app(
     database: Optional[Database] = None,
     enable_scheduler: bool = True,
@@ -64,6 +120,8 @@ def create_app(
         version="1.0.0",
         lifespan=lifespan,
     )
+    application.add_middleware(_StaticCacheHeadersMiddleware)
+    application.add_middleware(GZipMiddleware, minimum_size=512, compresslevel=5)
     application.state.db = active_db
     application.state.event_bus = event_bus
     application.state.crawl_service = crawl_service
@@ -88,10 +146,21 @@ def create_app(
 
     if STATIC_DIR.exists():
         application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        index_cache = _MemoryFileCache(STATIC_DIR / "index.html", "text/html; charset=utf-8")
+        sw_cache = _MemoryFileCache(STATIC_DIR / "sw.js", "application/javascript; charset=utf-8")
 
         @application.get("/", include_in_schema=False)
-        async def serve_index() -> FileResponse:
-            return FileResponse(str(STATIC_DIR / "index.html"))
+        async def serve_index(request: Request) -> Response:
+            return index_cache.build_response(request)
+
+        @application.get("/sw.js", include_in_schema=False)
+        async def serve_service_worker(request: Request) -> Response:
+            if not (STATIC_DIR / "sw.js").exists():
+                return Response(status_code=404)
+            return sw_cache.build_response(
+                request,
+                extra_headers={"Service-Worker-Allowed": "/"},
+            )
 
     return application
 

@@ -4555,6 +4555,11 @@ dialog.admin-auth-modal {
   contain-intrinsic-size: auto 560px;
 }
 
+.leaderboard-list .rank-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
+
 @supports not (content-visibility: auto) {
   .leaderboard-pane {
     contain: layout style paint;
