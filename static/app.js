@@ -8,8 +8,9 @@ import {
   renderTelemetryChart,
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
+  renderLaunchCurveChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261129c";
+} from "./charts.js?v=20261129d";
 import {
   animateNumber,
   runViewTransition,
@@ -23,12 +24,13 @@ import {
   getDemoDashboard,
   getDemoVideoHistory,
   getDemoVideoLaunchBenchmark,
+  getDemoVideoLaunchCurve,
   getDemoAccounts,
   switchDemoAccount,
   reorderDemoAccounts,
   buildFallbackCoverSvg,
   buildDemoAvatarSvg,
-} from "./demo-data.js?v=20261129a";
+} from "./demo-data.js?v=20261129d";
 
 const THEME_STORAGE_KEY = "bilipulse_theme";
 const ACTIVE_UID_STORAGE_KEY = "bilipulse_active_uid";
@@ -101,6 +103,8 @@ const state = {
   modalAbortController: null,
   modalLoadingTimer: null,
   modalPoints: null,
+  modalBenchView: "curve",
+  modalCurveHorizon: 48,
   modalBenchHours: null,
   modalBenchReqSeq: 0,
   modalBenchAbortController: null,
@@ -328,8 +332,10 @@ async function apiFetch(url, options = {}) {
 
   const text = await resp.text();
   let data = {};
+  let parsedJson = false;
   try {
     data = text ? JSON.parse(text) : {};
+    parsedJson = true;
   } catch {
     data = { detail: text };
   }
@@ -342,12 +348,27 @@ async function apiFetch(url, options = {}) {
       };
       syncAdminAuthControls();
     }
-    const detail =
+    const rawDetail =
       typeof data.detail === "string"
         ? data.detail
         : Array.isArray(data.detail)
           ? data.detail.map((d) => d.msg || JSON.stringify(d)).join("; ")
           : data.message || `HTTP ${resp.status}`;
+    const looksLikeHtml =
+      !parsedJson &&
+      (/^\s*<!doctype\s+html/i.test(rawDetail) ||
+        /<html[\s>]/i.test(rawDetail) ||
+        /<body[\s>]/i.test(rawDetail));
+    let detail = rawDetail;
+    if (looksLikeHtml) {
+      if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+        detail = `服务正在重启或网关暂时不可用 (HTTP ${resp.status})，请稍后重试`;
+      } else {
+        detail = `服务器返回异常页面 (HTTP ${resp.status})`;
+      }
+    } else if (detail.length > 260) {
+      detail = `${detail.slice(0, 260)}…`;
+    }
     const err = new Error(detail);
     err.status = resp.status;
     throw err;
@@ -3890,36 +3911,60 @@ function formatBenchPlayLabel(value) {
 }
 
 function syncModalBenchmarkControls(payload = null) {
-  const group = document.getElementById("modalBenchmarkHoursGroup");
+  const viewGroup = document.getElementById("modalBenchmarkViewGroup");
+  const curveGroup = document.getElementById("modalCurveHorizonGroup");
+  const scatterGroup = document.getElementById("modalBenchmarkHoursGroup");
   const sameAgeBtn = document.getElementById("btnBenchSameAge");
-  if (!group) return;
+  const isCurve = state.modalBenchView === "curve";
 
-  const ageH = Number(payload?.target_age_hours ?? 0);
-  const canSameAge =
-    Boolean(payload?.target_has_birth_tracking) && Number.isFinite(ageH) && ageH > 0 && ageH < 72;
-  const effectiveHours = Number(payload?.hours ?? (state.modalBenchHours ?? 24));
-  const isSameAgeActive =
-    state.modalBenchHours === null
-      ? payload?.mode === "same_age" || (canSameAge && ageH < 48)
-      : false;
-
-  if (sameAgeBtn) {
-    sameAgeBtn.classList.toggle("hidden", !canSameAge);
-    if (canSameAge) {
-      const clampedAge = Math.max(0.5, Number(ageH.toFixed(1)));
-      sameAgeBtn.textContent = `同龄 ${clampedAge}h`;
-    } else {
-      sameAgeBtn.textContent = "同龄";
+  if (viewGroup) {
+    for (const btn of viewGroup.querySelectorAll(".bench-hour-btn[data-bench-view]")) {
+      const active = btn.dataset.benchView === state.modalBenchView;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
     }
-    sameAgeBtn.classList.toggle("active", isSameAgeActive && canSameAge);
-    sameAgeBtn.setAttribute("aria-pressed", String(isSameAgeActive && canSameAge));
   }
+  if (curveGroup) {
+    curveGroup.classList.toggle("hidden", !isCurve);
+    const activeHorizon = Number(payload?.horizon_hours ?? state.modalCurveHorizon ?? 48);
+    for (const btn of curveGroup.querySelectorAll(".bench-hour-btn[data-curve-horizon]")) {
+      const h = Number(btn.dataset.curveHorizon || 48);
+      const active = h === activeHorizon;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
+  if (scatterGroup) {
+    scatterGroup.classList.toggle("hidden", isCurve);
+    if (!isCurve) {
+      const ageH = Number(payload?.target_age_hours ?? 0);
+      const canSameAge =
+        Boolean(payload?.target_has_birth_tracking) && Number.isFinite(ageH) && ageH > 0 && ageH < 72;
+      const effectiveHours = Number(payload?.hours ?? (state.modalBenchHours ?? 24));
+      const isSameAgeActive =
+        state.modalBenchHours === null
+          ? payload?.mode === "same_age" || (canSameAge && ageH < 48)
+          : false;
 
-  for (const btn of group.querySelectorAll(".bench-hour-btn[data-bench-hours]")) {
-    const h = Number(btn.dataset.benchHours || 0);
-    const active = !isSameAgeActive && Math.abs(h - effectiveHours) < 0.05;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-pressed", String(active));
+      if (sameAgeBtn) {
+        sameAgeBtn.classList.toggle("hidden", !canSameAge);
+        if (canSameAge) {
+          const clampedAge = Math.max(0.5, Number(ageH.toFixed(1)));
+          sameAgeBtn.textContent = `同龄 ${clampedAge}h`;
+        } else {
+          sameAgeBtn.textContent = "同龄";
+        }
+        sameAgeBtn.classList.toggle("active", isSameAgeActive && canSameAge);
+        sameAgeBtn.setAttribute("aria-pressed", String(isSameAgeActive && canSameAge));
+      }
+
+      for (const btn of scatterGroup.querySelectorAll(".bench-hour-btn[data-bench-hours]")) {
+        const h = Number(btn.dataset.benchHours || 0);
+        const active = !isSameAgeActive && Math.abs(h - effectiveHours) < 0.05;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      }
+    }
   }
 }
 
@@ -3936,6 +3981,42 @@ function formatBenchShortDate(tsSec) {
 function renderModalBenchmarkLegend(payload) {
   const legendEl = document.getElementById("modalBenchmarkLegend");
   if (!legendEl) return;
+
+  if (state.modalBenchView === "curve") {
+    if (!payload || (!payload.target_has_birth_tracking && (!payload.band_series || payload.band_series.length < 2))) {
+      legendEl.innerHTML = "";
+      return;
+    }
+    const items = [];
+    if (payload.target_has_birth_tracking) {
+      items.push(
+        `<span class="bench-legend-item is-target-legend"><span class="bench-line-swatch is-target"></span><span>★ 当前稿件 (${payload.target_age_hours}h)</span></span>`
+      );
+    } else {
+      const pubDate = formatBenchShortDate(payload.target_pubdate);
+      const monDate = formatBenchShortDate(payload.monitoring_started_ts);
+      const reason =
+        pubDate && monDate
+          ? `当前稿件无曲线：发布于 ${pubDate}，早于监控起点 ${monDate}，仅展示同账号历史成长带`
+          : "当前稿件早于本号监控起点，仅展示同账号历史成长带";
+      items.push(`<span class="bench-legend-notice mono">${escapeHtml(reason)}</span>`);
+    }
+    if (Number(payload.hit_count || 0) > 0) {
+      const hitLbl = `${formatBenchPlayLabel(payload.hit_play_threshold || 50000)}+ 爆款中位 (${Number(payload.hit_count || 0)})`;
+      items.push(
+        `<span class="bench-legend-item"><span class="bench-line-swatch is-hit"></span><span>${escapeHtml(hitLbl)}</span></span>`
+      );
+    }
+    items.push(
+      '<span class="bench-legend-item"><span class="bench-line-swatch is-mid"></span><span>历史中位 (P50)</span></span>'
+    );
+    items.push(
+      '<span class="bench-legend-item"><span class="bench-band-swatch"></span><span>典型区间 (P25–P75)</span></span>'
+    );
+    legendEl.innerHTML = items.join("");
+    return;
+  }
+
   if (!payload || (!payload.target && (!payload.peers || payload.peers.length === 0))) {
     legendEl.innerHTML = "";
     return;
@@ -3981,19 +4062,42 @@ function renderModalBenchmarkHeader(payload) {
   const titleEl = document.getElementById("modalBenchmarkTitle");
   const metaEl = document.getElementById("modalBenchmarkMeta");
   if (!payload) {
-    if (titleEl) titleEl.textContent = "同龄起量位置对标";
+    if (titleEl) {
+      titleEl.textContent =
+        state.modalBenchView === "curve" ? "同龄起量成长曲线" : "同龄起量位置对标";
+    }
     if (metaEl) metaEl.textContent = "--";
     return;
   }
+
+  const peerCnt = Number(payload.peer_count || 0);
+  const peerDays = Number(payload.peer_days ?? 90);
+  const scopeLabel =
+    peerDays === 90 ? "近3个月" : peerDays > 0 ? `近${peerDays}天` : "全部";
+
+  if (state.modalBenchView === "curve") {
+    const horizon = Number(payload.horizon_hours || 48);
+    const horizonText = horizon >= 168 ? "7天" : `${horizon}h`;
+    if (titleEl) {
+      titleEl.textContent = `发布后 ${horizonText} 同龄成长曲线`;
+    }
+    if (metaEl) {
+      const parts = [`${scopeLabel}同账号 ${peerCnt} 支历史稿`];
+      if (!payload.target_has_birth_tracking) {
+        parts.push("本稿早于监控起点，仅展示历史成长带");
+      } else {
+        parts.push(`横轴为发布后经过时间，纵轴为累计播放`);
+      }
+      metaEl.textContent = parts.join(" · ");
+    }
+    return;
+  }
+
   const h = Number(payload.hours || 8);
   if (titleEl) {
     titleEl.textContent = `发布后 ${h}h 起量位置对标`;
   }
   if (metaEl) {
-    const peerCnt = Number(payload.peer_count || 0);
-    const peerDays = Number(payload.peer_days ?? 90);
-    const scopeLabel =
-      peerDays === 90 ? "近3个月" : peerDays > 0 ? `近${peerDays}天` : "全部";
     const parts = [`${scopeLabel}同账号 ${peerCnt} 支历史稿`];
     if (!payload.target_has_birth_tracking) {
       parts.push("本稿早于监控起点，仅展示历史对标");
@@ -4019,19 +4123,25 @@ function paintModalBenchmarkPayload(payload) {
   syncModalBenchmarkControls(payload);
   renderModalBenchmarkHeader(payload);
   renderModalBenchmarkLegend(payload);
-  renderLaunchBenchmarkChart(chartEl, payload, {
-    onSelectVideo: (peerBvid, peerTitle) => {
-      if (peerBvid && peerBvid !== state.modalBvid) {
-        openVideoModal(peerBvid, peerTitle);
-      }
-    },
-  });
+  if (state.modalBenchView === "curve") {
+    renderLaunchCurveChart(chartEl, payload);
+  } else {
+    renderLaunchBenchmarkChart(chartEl, payload, {
+      onSelectVideo: (peerBvid, peerTitle) => {
+        if (peerBvid && peerBvid !== state.modalBvid) {
+          openVideoModal(peerBvid, peerTitle);
+        }
+      },
+    });
+  }
 }
 
 async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } = {}) {
   const chartEl = document.getElementById("modalBenchmarkChart");
   if (!bvid || !chartEl) return;
 
+  const isCurve = state.modalBenchView === "curve";
+  const curveHorizon = Number(state.modalCurveHorizon || 48);
   const reqId = ++state.modalBenchReqSeq;
   if (state.modalBenchAbortController) {
     state.modalBenchAbortController.abort();
@@ -4039,7 +4149,9 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
   }
 
   if (state.demoMode) {
-    const payload = getDemoVideoLaunchBenchmark(state, bvid, hours);
+    const payload = isCurve
+      ? getDemoVideoLaunchCurve(state, bvid, curveHorizon)
+      : getDemoVideoLaunchBenchmark(state, bvid, hours);
     if (state.modalBvid !== bvid || reqId !== state.modalBenchReqSeq) return;
     if (payload) {
       requestAnimationFrame(() => {
@@ -4051,7 +4163,9 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
     return;
   }
 
-  const cacheKey = `${bvid}::${hours == null ? "auto" : Number(hours).toFixed(1)}`;
+  const cacheKey = isCurve
+    ? `curve::${bvid}::${curveHorizon}`
+    : `scatter::${bvid}::${hours == null ? "auto" : Number(hours).toFixed(1)}`;
   const cached = !silent ? state.launchBenchmarkCache.get(cacheKey) : null;
   const nowMs = Date.now();
   let paintedFromCache = false;
@@ -4069,17 +4183,20 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
 
   if (!silent && !paintedFromCache) {
     clearLaunchBenchmarkChart(chartEl);
-    chartEl.innerHTML = '<div class="chart-empty mono">正在计算同龄起量对标位置…</div>';
+    chartEl.innerHTML = `<div class="chart-empty mono">${isCurve ? "正在计算同龄成长曲线…" : "正在计算同龄起量对标位置…"}</div>`;
   }
 
   const controller = new AbortController();
   state.modalBenchAbortController = controller;
   try {
-    const qs = hours != null ? `?hours=${encodeURIComponent(String(hours))}` : "";
-    const payload = await apiFetch(
-      `/api/videos/${encodeURIComponent(bvid)}/launch-benchmark${qs}`,
-      { signal: controller.signal }
-    );
+    let url;
+    if (isCurve) {
+      url = `/api/videos/${encodeURIComponent(bvid)}/launch-curve?horizon_hours=${encodeURIComponent(String(curveHorizon))}`;
+    } else {
+      const qs = hours != null ? `?hours=${encodeURIComponent(String(hours))}` : "";
+      url = `/api/videos/${encodeURIComponent(bvid)}/launch-benchmark${qs}`;
+    }
+    const payload = await apiFetch(url, { signal: controller.signal });
     const modal = document.getElementById("videoModal");
     if (state.modalBvid !== bvid || reqId !== state.modalBenchReqSeq) return;
     if (silent && (!modal || !modal.open)) return;
@@ -4101,7 +4218,7 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
       return;
     }
     clearLaunchBenchmarkChart(chartEl);
-    chartEl.innerHTML = `<div class="chart-empty mono">起量对标加载失败: ${escapeHtml(err.message)}</div>`;
+    chartEl.innerHTML = `<div class="chart-empty mono">起量对比加载失败: ${escapeHtml(err.message)}</div>`;
   } finally {
     if (state.modalBenchAbortController === controller) {
       state.modalBenchAbortController = null;
@@ -4118,7 +4235,10 @@ function refreshOpenDemoModal(bvid) {
   state.modalPoints = series;
   updateModalStatsFromVideoAndPoints(bvid, series);
   renderModalCharts(series, false);
-  const bench = getDemoVideoLaunchBenchmark(state, bvid, state.modalBenchHours);
+  const bench =
+    state.modalBenchView === "curve"
+      ? getDemoVideoLaunchCurve(state, bvid, state.modalCurveHorizon)
+      : getDemoVideoLaunchBenchmark(state, bvid, state.modalBenchHours);
   if (bench) {
     paintModalBenchmarkPayload(bench);
   }
@@ -4268,6 +4388,9 @@ async function openVideoModal(bvid, fallbackTitle = "") {
   state.modalPoints = null;
   state.modalBenchHours = null;
   state.modalBenchPayload = null;
+  const openedPub = Number(video?.pubdate || 0);
+  const openedAgeH = openedPub > 0 ? Math.max(0, (Date.now() / 1000 - openedPub) / 3600) : 48;
+  state.modalCurveHorizon = openedAgeH > 0 && openedAgeH < 18 ? 24 : 48;
   renderModalBenchmarkHeader(null);
   renderModalBenchmarkLegend(null);
   syncModalBenchmarkControls(null);
@@ -6812,11 +6935,37 @@ function bindEvents(settingsValidator, accountValidator, zoneLookupValidator) {
     }
   });
 
-  // Video Modal Launch Benchmark Checkpoint Switcher
+  // Video Modal Launch Benchmark View Switcher & Horizon / Checkpoint Controls
+  const modalBenchViewGroup = document.getElementById("modalBenchmarkViewGroup");
+  modalBenchViewGroup?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".bench-hour-btn[data-bench-view]");
+    if (!btn || !state.modalBvid) return;
+    const nextView = btn.dataset.benchView === "scatter" ? "scatter" : "curve";
+    if (nextView === state.modalBenchView) return;
+    state.modalBenchView = nextView;
+    state.modalBenchPayload = null;
+    syncModalBenchmarkControls(null);
+    loadVideoLaunchBenchmark(state.modalBvid, state.modalBenchHours, { silent: false });
+  });
+
+  const modalCurveHorizonGroup = document.getElementById("modalCurveHorizonGroup");
+  modalCurveHorizonGroup?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".bench-hour-btn[data-curve-horizon]");
+    if (!btn || !state.modalBvid) return;
+    const nextHorizon = Number(btn.dataset.curveHorizon || 48);
+    if (!Number.isFinite(nextHorizon) || nextHorizon <= 0) return;
+    if (state.modalBenchView === "curve" && nextHorizon === state.modalCurveHorizon) return;
+    state.modalBenchView = "curve";
+    state.modalCurveHorizon = nextHorizon;
+    syncModalBenchmarkControls(state.modalBenchPayload);
+    loadVideoLaunchBenchmark(state.modalBvid, null, { silent: false });
+  });
+
   const modalBenchGroup = document.getElementById("modalBenchmarkHoursGroup");
   modalBenchGroup?.addEventListener("click", (ev) => {
     const btn = ev.target.closest(".bench-hour-btn");
     if (!btn || !state.modalBvid) return;
+    state.modalBenchView = "scatter";
     if (btn.dataset.benchMode === "same_age") {
       state.modalBenchHours = null;
       syncModalBenchmarkControls(state.modalBenchPayload);

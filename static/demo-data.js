@@ -1408,3 +1408,102 @@ export function getDemoVideoLaunchBenchmark(stateOrDataset, bvid, hours = null) 
     },
   };
 }
+
+export function getDemoVideoLaunchCurve(stateOrDataset, bvid, horizonHours = 48) {
+  const ds = resolveDataset(stateOrDataset);
+  const videos = Array.isArray(ds.videos) ? ds.videos : [];
+  const targetVid = videos.find((v) => v.bvid === bvid) || videos[0];
+  if (!targetVid) return null;
+
+  const horizon = horizonHours <= 24 ? 24 : horizonHours <= 48 ? 48 : horizonHours <= 72 ? 72 : 168;
+  const grid =
+    horizon <= 24
+      ? [0, 1, 2, 4, 6, 8, 12, 16, 20, 24]
+      : horizon <= 48
+        ? [0, 2, 4, 6, 8, 12, 16, 24, 32, 40, 48]
+        : horizon <= 72
+          ? [0, 2, 6, 12, 24, 36, 48, 60, 72]
+          : [0, 6, 12, 24, 48, 72, 96, 120, 144, 168];
+
+  const nowTs = Math.floor(Date.now() / 1000);
+  const targetPub = Number(targetVid.pubdate || nowTs - 10 * 3600);
+  const targetAgeH = Math.max(0.5, (nowTs - targetPub) / 3600);
+  const peers = videos.filter((v) => v.bvid !== targetVid.bvid);
+  const sortedFinal = peers.map((v) => Number(v.play_count || 10000)).sort((a, b) => a - b);
+  const hitPlay = sortedFinal.length
+    ? sortedFinal[Math.floor((sortedFinal.length - 1) * 0.72)]
+    : 50000;
+  const hitPeers = peers.filter((v) => Number(v.play_count || 0) >= hitPlay);
+
+  const curveRatio = (h) => Math.min(0.95, Math.pow(Math.max(0, h) / 72, 0.62));
+  const qAt = (arr, q) => {
+    if (!arr.length) return null;
+    const pos = q * (arr.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.min(arr.length - 1, lo + 1);
+    return Math.round(arr[lo] + (arr[hi] - arr[lo]) * (pos - lo));
+  };
+
+  const bandSeries = grid.map((h) => {
+    if (h === 0) {
+      return {
+        hour: 0,
+        p25: 0,
+        p50: 0,
+        p75: 0,
+        hit_p50: hitPeers.length ? 0 : null,
+        hit_min: hitPeers.length >= 2 ? 0 : null,
+        sample_count: peers.length,
+      };
+    }
+    const r = curveRatio(h);
+    const vals = peers.map((v) => Math.round(Number(v.play_count || 8000) * r)).sort((a, b) => a - b);
+    const hVals = hitPeers.map((v) => Math.round(Number(v.play_count || 50000) * r)).sort((a, b) => a - b);
+    return {
+      hour: h,
+      p25: qAt(vals, 0.25),
+      p50: qAt(vals, 0.5),
+      p75: qAt(vals, 0.75),
+      hit_p50: qAt(hVals, 0.5),
+      hit_min: hVals.length >= 2 ? hVals[0] : null,
+      sample_count: vals.length,
+    };
+  });
+
+  const targetFinal = Math.max(1000, Number(targetVid.play_count || 12000));
+  const targetPoints = grid
+    .filter((h) => h <= targetAgeH)
+    .map((h) => ({
+      hour: h,
+      play: h === 0 ? 0 : Math.round(targetFinal * curveRatio(h)),
+      online: Math.max(2, Number(targetVid.last_online_count || 15)),
+    }));
+  if (targetAgeH < horizon && targetPoints.length > 0) {
+    const tipH = Number(targetAgeH.toFixed(1));
+    if (Math.abs(targetPoints[targetPoints.length - 1].hour - tipH) >= 0.2) {
+      targetPoints.push({
+        hour: tipH,
+        play: Math.round(targetFinal * curveRatio(tipH)),
+        online: Number(targetVid.last_online_count || 15),
+      });
+    }
+  }
+
+  return {
+    bvid: targetVid.bvid,
+    uid: ds.settings?.uid || "demo",
+    account_name: ds.settings?.account_name || "示例账号",
+    horizon_hours: horizon,
+    peer_days: 90,
+    target_pubdate: targetPub,
+    target_age_hours: Number(targetAgeH.toFixed(1)),
+    target_has_birth_tracking: targetPoints.length >= 2,
+    monitoring_started_ts: nowTs - 14 * 86400,
+    hit_play_threshold: hitPlay,
+    peer_count: peers.length,
+    hit_count: hitPeers.length,
+    target_title: targetVid.title || targetVid.bvid,
+    target_points: targetPoints,
+    band_series: bandSeries,
+  };
+}

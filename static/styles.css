@@ -2674,6 +2674,61 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
   flex-wrap: wrap;
 }
 
+.bench-toolbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bench-view-group .bench-hour-btn.active {
+  color: var(--sig-cyan);
+  background: var(--sig-cyan-dim);
+  border-color: var(--sig-cyan);
+}
+
+.bench-line-swatch {
+  width: 14px;
+  height: 0;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.bench-line-swatch.is-target {
+  border-top: 2.5px solid var(--sig-pink);
+}
+
+.bench-line-swatch.is-hit {
+  border-top: 2px dashed var(--sig-emerald);
+}
+
+.bench-line-swatch.is-mid {
+  border-top: 2px dashed var(--sig-amber);
+}
+
+.bench-band-swatch {
+  width: 12px;
+  height: 8px;
+  display: inline-block;
+  flex-shrink: 0;
+  background: var(--sig-amber-dim);
+  border: 1px solid var(--sig-amber);
+}
+
+.bench-curve-lbl {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.bench-curve-lbl.is-hit {
+  fill: var(--sig-emerald);
+}
+
+.bench-curve-lbl.is-mid {
+  fill: var(--sig-amber);
+}
+
 .bench-hour-btn {
   appearance: none;
   border: 1px solid transparent;

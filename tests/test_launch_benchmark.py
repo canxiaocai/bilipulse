@@ -241,3 +241,46 @@ def test_launch_benchmark_defaults_to_recent_90_days_peers(tmp_path: Path):
     assert res_all["peer_days"] == 0
     assert {p["bvid"] for p in res_all["peers"]} == {"BV1rec10d", "BV1old120d"}
 
+
+def test_launch_curve_db_and_api(tmp_path: Path):
+    db = Database(db_path=tmp_path / "curve.db")
+    now_ts = int(time.time())
+    _seed_launch_benchmark_db(db, now_ts)
+
+    res = db.get_video_launch_curve("BV1new", horizon_hours=24, now_ts=now_ts)
+    assert res is not None
+    assert res["horizon_hours"] == 24
+    assert res["peer_days"] == 90
+    assert res["peer_count"] == 4
+    assert res["target_has_birth_tracking"] is True
+    # Target curve starts at 0h and ends at live tip 7.5h
+    assert res["target_points"][0]["hour"] == 0.0
+    assert res["target_points"][-1]["hour"] == 7.5
+    assert res["target_points"][-1]["play"] == 3100
+    # Band series includes 0h, 8h, and 24h with monotonic quantiles p25 <= p50 <= p75
+    by_h = {pt["hour"]: pt for pt in res["band_series"]}
+    assert 0.0 in by_h and 8.0 in by_h and 24.0 in by_h
+    assert by_h[8.0]["p25"] <= by_h[8.0]["p50"] <= by_h[8.0]["p75"]
+    assert by_h[24.0]["hit_p50"] >= by_h[24.0]["p50"]
+
+    # Legacy pre-monitoring video still returns band_series with target_has_birth_tracking=False
+    res_legacy = db.get_video_launch_curve("BV1legacy", horizon_hours=48, now_ts=now_ts)
+    assert res_legacy is not None
+    assert res_legacy["target_has_birth_tracking"] is False
+    assert res_legacy["target_points"] == []
+    assert len(res_legacy["band_series"]) >= 2
+
+    # API test
+    app = create_app(database=db, enable_scheduler=False)
+    with TestClient(app) as client:
+        r = client.get("/api/videos/BV1new/launch-curve?horizon_hours=24")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["bvid"] == "BV1new"
+        assert body["horizon_hours"] == 24
+        assert body["peer_count"] == 4
+
+        r404 = client.get("/api/videos/BV1missing/launch-curve")
+        assert r404.status_code == 404
+
+

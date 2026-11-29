@@ -3745,6 +3745,370 @@ class Database:
             },
         }
 
+    @staticmethod
+    def _sample_video_curve_at_hours(
+        points: list[tuple[int, Optional[int], int]],
+        pubdate: int,
+        grid_hours: list[float],
+        now_ts: int,
+        *,
+        current_play: Optional[int] = None,
+        current_online: int = 0,
+        include_live_tip: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Sample (hour, play, online) on grid_hours using linear interpolation over merged snapshots."""
+        # Extract play observations (ts, play) sorted ascending
+        play_pts: list[tuple[int, int]] = []
+        onl_pts: list[tuple[int, int]] = []
+        for ts, play, onl in points:
+            if ts < pubdate - 300:
+                continue
+            onl_pts.append((ts, max(0, int(onl))))
+            if play is not None:
+                val = max(0, int(play))
+                if play_pts and val < play_pts[-1][1]:
+                    val = play_pts[-1][1]
+                play_pts.append((ts, val))
+
+        age_hours = max(0.0, (now_ts - pubdate) / 3600.0)
+        horizon_max = grid_hours[-1] if grid_hours else 48.0
+
+        def _interp_play(target_ts: int, tol_sec: int) -> Optional[int]:
+            if not play_pts:
+                return None
+            # Binary search for rightmost <= target_ts
+            lo, hi = 0, len(play_pts) - 1
+            pre_idx = -1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if play_pts[mid][0] <= target_ts:
+                    pre_idx = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            post_idx = pre_idx + 1 if pre_idx + 1 < len(play_pts) else -1
+
+            pre = play_pts[pre_idx] if pre_idx >= 0 else None
+            post = play_pts[post_idx] if post_idx >= 0 else None
+
+            pre_ok = pre is not None and (target_ts - pre[0]) <= tol_sec
+            post_ok = post is not None and (post[0] - target_ts) <= tol_sec
+
+            if pre_ok and post_ok:
+                assert pre is not None and post is not None
+                if pre[0] == post[0]:
+                    return max(pre[1], post[1])
+                ratio = (target_ts - pre[0]) / (post[0] - pre[0])
+                return int(round(pre[1] + max(0, post[1] - pre[1]) * ratio))
+            if pre_ok:
+                assert pre is not None
+                return pre[1]
+            if post_ok:
+                assert post is not None
+                return post[1]
+            # Smooth interpolation between pubdate (0 plays) and first post observation if within first 2h
+            if pre is None and post is not None and (post[0] - pubdate) <= 4 * 3600 and target_ts >= pubdate:
+                span = max(1, post[0] - pubdate)
+                ratio = max(0.0, min(1.0, (target_ts - pubdate) / span))
+                return int(round(post[1] * ratio))
+            return None
+
+        def _nearest_online(target_ts: int, tol_sec: int) -> Optional[int]:
+            if not onl_pts:
+                return None
+            lo, hi = 0, len(onl_pts) - 1
+            best_idx = -1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if onl_pts[mid][0] <= target_ts:
+                    best_idx = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            cands = []
+            if best_idx >= 0:
+                cands.append(onl_pts[best_idx])
+            if best_idx + 1 < len(onl_pts):
+                cands.append(onl_pts[best_idx + 1])
+            best = min(cands, key=lambda x: abs(x[0] - target_ts)) if cands else None
+            if best is not None and abs(best[0] - target_ts) <= tol_sec:
+                return best[1]
+            return None
+
+        sampled: list[dict[str, Any]] = []
+        for h in grid_hours:
+            if h == 0:
+                sampled.append({"hour": 0.0, "play": 0, "online": 0})
+                continue
+            target_ts = pubdate + int(round(h * 3600))
+            if target_ts > now_ts + 300:
+                break
+            tol = 1800 if h <= 3 else (3600 if h <= 12 else (7200 if h <= 48 else 14400))
+            p_val = _interp_play(target_ts, tol)
+            if p_val is None and include_live_tip and current_play is not None and abs(now_ts - target_ts) <= max(tol, 1800):
+                p_val = max(0, int(current_play))
+            if p_val is not None:
+                o_val = _nearest_online(target_ts, tol)
+                sampled.append({"hour": float(h), "play": p_val, "online": o_val})
+
+        if include_live_tip and 0.1 <= age_hours < horizon_max and current_play is not None:
+            tip_h = round(age_hours, 1)
+            if not sampled or abs(sampled[-1]["hour"] - tip_h) >= 0.15:
+                last_play = sampled[-1]["play"] if sampled else 0
+                sampled.append(
+                    {
+                        "hour": tip_h,
+                        "play": max(last_play, max(0, int(current_play))),
+                        "online": max(0, int(current_online or 0)),
+                    }
+                )
+        return sampled
+
+    def get_video_launch_curve(
+        self,
+        bvid: str,
+        horizon_hours: int = 48,
+        max_peers: int = 60,
+        peer_days: int = 90,
+        now_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Build a time-axis (0h..horizon_hours) play growth curve vs same-account historical bands."""
+        now_epoch = int(now_ts if now_ts is not None else time.time())
+        resolved_peer_days = max(0, int(peer_days))
+        if horizon_hours <= 24:
+            horizon = 24
+            grid_hours = [0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 15.0, 18.0, 21.0, 24.0]
+        elif horizon_hours <= 48:
+            horizon = 48
+            grid_hours = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 20.0, 24.0, 30.0, 36.0, 42.0, 48.0]
+        elif horizon_hours <= 72:
+            horizon = 72
+            grid_hours = [0.0, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 18.0, 24.0, 30.0, 36.0, 48.0, 60.0, 72.0]
+        else:
+            horizon = 168
+            grid_hours = [0.0, 2.0, 6.0, 12.0, 24.0, 36.0, 48.0, 72.0, 96.0, 120.0, 144.0, 168.0]
+
+        with self.read_connection() as conn:
+            target_row = conn.execute(
+                """
+                SELECT bvid, uid, title, pubdate, duration, play_count,
+                       play_count_7d, play_count_7d_ts, play_count_7d_locked,
+                       like_count, coin_count, reply_count, last_online_count
+                FROM videos
+                WHERE bvid = ?
+                LIMIT 1
+                """,
+                (bvid,),
+            ).fetchone()
+            if target_row is None:
+                return None
+
+            uid = str(target_row["uid"])
+            acc_row = conn.execute(
+                "SELECT account_name FROM monitored_accounts WHERE uid = ? LIMIT 1",
+                (uid,),
+            ).fetchone()
+            account_name = str(acc_row["account_name"]) if acc_row and acc_row["account_name"] else uid
+
+            min_snap_row = conn.execute(
+                "SELECT MIN(collected_at_ts) FROM account_snapshots WHERE uid = ?",
+                (uid,),
+            ).fetchone()
+            monitoring_started_ts = (
+                int(min_snap_row[0])
+                if min_snap_row and min_snap_row[0] is not None
+                else 0
+            )
+
+            target_pub = int(target_row["pubdate"] or 0)
+            target_age_hours = (
+                max(0.0, (now_epoch - target_pub) / 3600.0) if target_pub > 0 else 0.0
+            )
+            birth_cutoff_ts = max(0, monitoring_started_ts - 3600) if monitoring_started_ts > 0 else 0
+            recent_cutoff_ts = (
+                max(0, now_epoch - resolved_peer_days * 86400)
+                if resolved_peer_days > 0
+                else 0
+            )
+            peer_pub_cutoff_ts = max(birth_cutoff_ts, recent_cutoff_ts)
+
+            def _fetch_merged_series(v_bvid: str, v_pub: int) -> list[tuple[int, Optional[int], int]]:
+                end_ts = min(now_epoch, v_pub + horizon * 3600 + 7200)
+                s_rows = conn.execute(
+                    """
+                    SELECT collected_at_ts, play_count, online_count
+                    FROM video_online_snapshots
+                    WHERE bvid = ? AND collected_at_ts >= ? AND collected_at_ts <= ?
+                    ORDER BY collected_at_ts ASC
+                    """,
+                    (v_bvid, v_pub, end_ts),
+                ).fetchall()
+                p_rows = conn.execute(
+                    """
+                    SELECT collected_at_ts, play_count, online_count
+                    FROM video_pulse_snapshots
+                    WHERE bvid = ? AND collected_at_ts >= ? AND collected_at_ts <= ?
+                    ORDER BY collected_at_ts ASC
+                    """,
+                    (v_bvid, v_pub, end_ts),
+                ).fetchall()
+                merged = [
+                    (int(r[0]), r[1], int(r[2] or 0))
+                    for r in s_rows
+                    if r[0] is not None
+                ]
+                merged.extend(
+                    (int(r[0]), r[1], int(r[2] or 0))
+                    for r in p_rows
+                    if r[0] is not None
+                )
+                merged.sort(key=lambda x: x[0])
+                return merged
+
+            target_has_birth = bool(
+                target_pub > 0 and (birth_cutoff_ts == 0 or target_pub >= birth_cutoff_ts)
+            )
+            target_points: list[dict[str, Any]] = []
+            if target_has_birth:
+                t_raw = _fetch_merged_series(bvid, target_pub)
+                target_points = self._sample_video_curve_at_hours(
+                    t_raw,
+                    target_pub,
+                    grid_hours,
+                    now_epoch,
+                    current_play=int(target_row["play_count"] or 0),
+                    current_online=int(target_row["last_online_count"] or 0),
+                    include_live_tip=True,
+                )
+
+            peer_rows = conn.execute(
+                """
+                SELECT bvid, title, pubdate, duration, play_count,
+                       play_count_7d, play_count_7d_ts, play_count_7d_locked
+                FROM videos
+                WHERE uid = ?
+                  AND bvid != ?
+                  AND pubdate >= ?
+                ORDER BY pubdate DESC
+                LIMIT ?
+                """,
+                (uid, bvid, peer_pub_cutoff_ts, max(10, int(max_peers) * 2)),
+            ).fetchall()
+
+            peer_curves: list[dict[str, Any]] = []
+            for row in peer_rows:
+                v_pub = int(row["pubdate"] or 0)
+                if v_pub <= 0:
+                    continue
+                v_age_h = max(0.0, (now_epoch - v_pub) / 3600.0)
+                if v_age_h < 3.0:
+                    continue
+                raw = _fetch_merged_series(str(row["bvid"]), v_pub)
+                if not raw:
+                    continue
+                pts = self._sample_video_curve_at_hours(
+                    raw, v_pub, grid_hours, now_epoch, include_live_tip=False
+                )
+                if len(pts) < 2:
+                    continue
+                cur_play = max(0, int(row["play_count"] or 0))
+                p7d_view, _ = _resolve_video_play_count_7d_view(
+                    pubdate=v_pub,
+                    play_count=cur_play,
+                    stored_play_7d=row["play_count_7d"],
+                    stored_play_7d_ts=int(row["play_count_7d_ts"] or 0),
+                    stored_locked=int(row["play_count_7d_locked"] or 0),
+                    now_ts=now_epoch,
+                )
+                final_play = max(cur_play, int(p7d_view)) if p7d_view is not None else cur_play
+                peer_curves.append(
+                    {
+                        "bvid": str(row["bvid"]),
+                        "title": str(row["title"] or row["bvid"]),
+                        "age_hours": round(v_age_h, 1),
+                        "final_play": final_play,
+                        "by_hour": {pt["hour"]: pt["play"] for pt in pts},
+                    }
+                )
+                if len(peer_curves) >= max_peers:
+                    break
+
+        # Adaptive hit threshold consistent with launch benchmark
+        mature_plays = sorted(p["final_play"] for p in peer_curves if p["age_hours"] >= 48.0)
+        ref_plays = (
+            mature_plays
+            if len(mature_plays) >= 4
+            else sorted(p["final_play"] for p in peer_curves)
+        )
+        if ref_plays:
+            n_ref = len(ref_plays)
+            p75_ref = ref_plays[min(n_ref - 1, int(round((n_ref - 1) * 0.75)))]
+            hit_play = self._nice_play_threshold(p75_ref, floor_val=5000)
+        else:
+            hit_play = 50000
+
+        hit_peers = [p for p in peer_curves if p["final_play"] >= hit_play]
+
+        def _quantile(sorted_vals: list[int], q: float) -> Optional[int]:
+            if not sorted_vals:
+                return None
+            if len(sorted_vals) == 1:
+                return sorted_vals[0]
+            pos = q * (len(sorted_vals) - 1)
+            lo = int(pos)
+            hi = min(len(sorted_vals) - 1, lo + 1)
+            frac = pos - lo
+            return int(round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac))
+
+        band_series: list[dict[str, Any]] = []
+        for h in grid_hours:
+            if h == 0.0:
+                band_series.append(
+                    {
+                        "hour": 0.0,
+                        "p25": 0,
+                        "p50": 0,
+                        "p75": 0,
+                        "hit_p50": 0 if hit_peers else None,
+                        "hit_min": 0 if len(hit_peers) >= 2 else None,
+                        "sample_count": len(peer_curves),
+                    }
+                )
+                continue
+            vals = sorted(p["by_hour"][h] for p in peer_curves if h in p["by_hour"])
+            hit_vals = sorted(p["by_hour"][h] for p in hit_peers if h in p["by_hour"])
+            if not vals:
+                continue
+            band_series.append(
+                {
+                    "hour": float(h),
+                    "p25": _quantile(vals, 0.25),
+                    "p50": _quantile(vals, 0.50),
+                    "p75": _quantile(vals, 0.75),
+                    "hit_p50": _quantile(hit_vals, 0.50) if hit_vals else None,
+                    "hit_min": hit_vals[0] if len(hit_vals) >= 2 else None,
+                    "sample_count": len(vals),
+                }
+            )
+
+        return {
+            "bvid": bvid,
+            "uid": uid,
+            "account_name": account_name,
+            "horizon_hours": horizon,
+            "peer_days": resolved_peer_days,
+            "target_pubdate": target_pub,
+            "target_age_hours": round(target_age_hours, 1),
+            "target_has_birth_tracking": target_has_birth and len(target_points) >= 2,
+            "monitoring_started_ts": monitoring_started_ts,
+            "hit_play_threshold": hit_play,
+            "peer_count": len(peer_curves),
+            "hit_count": len(hit_peers),
+            "target_title": str(target_row["title"] or bvid),
+            "target_points": target_points,
+            "band_series": band_series,
+        }
+
     def prune_old_snapshots(self, retention_days: Optional[int] = None) -> dict[str, int]:
         """Delete account and pulse snapshots older than retention_days while keeping newest 2 account snapshots per UID."""
         with self.connection() as conn:

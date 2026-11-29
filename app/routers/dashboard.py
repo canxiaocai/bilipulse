@@ -552,6 +552,69 @@ async def get_video_launch_benchmark(
     return payload
 
 
+@router.get("/videos/{bvid}/launch-curve")
+async def get_video_launch_curve(
+    request: Request,
+    response: Response,
+    bvid: str,
+    horizon_hours: int = Query(
+        default=48,
+        ge=6,
+        le=168,
+        description="Time axis horizon in hours (24, 48, 72, or 168)",
+    ),
+    days: int = Query(
+        default=90,
+        ge=0,
+        le=3650,
+        description="Peer lookback window in days; default 90 (recent 3 months), 0 for all",
+    ),
+) -> dict[str, Any]:
+    """Return time-axis (0h..horizon) play growth curve vs same-account historical P25-P75 & hit bands."""
+    _apply_no_store_headers(request, response)
+    db = request.app.state.db
+    event_bus = getattr(request.app.state, "event_bus", None)
+    cache, cache_lock = _get_launch_benchmark_cache(request)
+
+    stamp = (
+        event_bus.revision if event_bus is not None else 0,
+        getattr(db, "write_version", 0),
+        int(time.time()) // 60,
+    )
+    cache_key = ("curve", bvid, horizon_hours, days)
+    now_mono = time.monotonic()
+
+    with cache_lock:
+        entry = cache.get(cache_key)
+        if entry is not None:
+            cached_stamp, cached_at, cached_payload = entry
+            if cached_stamp == stamp and (now_mono - cached_at) < LAUNCH_BENCHMARK_CACHE_TTL_SEC:
+                cache.move_to_end(cache_key)
+                return cached_payload
+            cache.pop(cache_key, None)
+
+    def _load() -> Optional[dict[str, Any]]:
+        return db.get_video_launch_curve(bvid, horizon_hours=horizon_hours, peer_days=days)
+
+    payload = await asyncio.to_thread(_load)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="未找到该视频记录")
+
+    end_stamp = (
+        event_bus.revision if event_bus is not None else 0,
+        getattr(db, "write_version", 0),
+        int(time.time()) // 60,
+    )
+    if end_stamp == stamp:
+        with cache_lock:
+            cache[cache_key] = (stamp, time.monotonic(), payload)
+            cache.move_to_end(cache_key)
+            while len(cache) > LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+
+    return payload
+
+
 @router.get("/crawl-logs")
 async def get_crawl_logs(
     request: Request,

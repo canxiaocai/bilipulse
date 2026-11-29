@@ -15,7 +15,7 @@
   <title>B站账号实时监控</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' fill='%2307090E'/%3E%3Crect x='2.5' y='4.5' width='23' height='19' stroke='%2300E5FF' stroke-width='2'/%3E%3Cpolyline points='5.5,16 9,16 11.2,10.5 14,20 16.8,13 19,16 22.5,16' stroke='%23FF2A7A' stroke-width='2.2' stroke-linecap='square' stroke-linejoin='miter'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/tokens-layout.css?v=20261129a" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261129c" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261129d" />
 </head>
 <body>
   <div class="studio-shell" id="studioShell">
@@ -506,27 +506,39 @@
           <div class="scope-plot modal-plot" id="modalVideoLikeDeltaChart"></div>
         </section>
 
-        <section class="modal-chart-pane modal-benchmark-pane pane-amber" id="modalBenchmarkPane" aria-label="同龄起量位置对标散点图">
+        <section class="modal-chart-pane modal-benchmark-pane pane-amber" id="modalBenchmarkPane" aria-label="同龄起量对比图">
           <header class="modal-chart-head modal-benchmark-head">
             <div class="modal-chart-title-wrap">
               <span class="scope-kicker mono">同龄体检 · LAUNCH BENCHMARK</span>
               <div class="modal-benchmark-heading-row">
-                <h3 class="modal-chart-heading" id="modalBenchmarkTitle">同龄起量位置对标</h3>
+                <h3 class="modal-chart-heading" id="modalBenchmarkTitle">同龄起量成长曲线</h3>
                 <span class="muted mono modal-benchmark-meta" id="modalBenchmarkMeta">--</span>
               </div>
             </div>
-            <div class="bench-hours-group" id="modalBenchmarkHoursGroup" role="group" aria-label="起量观测节点">
-              <button type="button" class="bench-hour-btn mono active" data-bench-mode="same_age" id="btnBenchSameAge" aria-pressed="true">同龄</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="6" aria-pressed="false">6h</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="8" aria-pressed="false">8h</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="12" aria-pressed="false">12h</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="24" aria-pressed="false">24h</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="48" aria-pressed="false">48h</button>
+            <div class="bench-toolbar-controls">
+              <div class="bench-hours-group bench-view-group" id="modalBenchmarkViewGroup" role="group" aria-label="对比图视图">
+                <button type="button" class="bench-hour-btn mono active" data-bench-view="curve" aria-pressed="true">成长曲线</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-view="scatter" aria-pressed="false">散点对标</button>
+              </div>
+              <div class="bench-hours-group" id="modalCurveHorizonGroup" role="group" aria-label="成长曲线时间轴范围">
+                <button type="button" class="bench-hour-btn mono" data-curve-horizon="24" aria-pressed="false">24h</button>
+                <button type="button" class="bench-hour-btn mono active" data-curve-horizon="48" aria-pressed="true">48h</button>
+                <button type="button" class="bench-hour-btn mono" data-curve-horizon="72" aria-pressed="false">72h</button>
+                <button type="button" class="bench-hour-btn mono" data-curve-horizon="168" aria-pressed="false">7天</button>
+              </div>
+              <div class="bench-hours-group hidden" id="modalBenchmarkHoursGroup" role="group" aria-label="散点观测节点">
+                <button type="button" class="bench-hour-btn mono active" data-bench-mode="same_age" id="btnBenchSameAge" aria-pressed="true">同龄</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="6" aria-pressed="false">6h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="8" aria-pressed="false">8h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="12" aria-pressed="false">12h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="24" aria-pressed="false">24h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="48" aria-pressed="false">48h</button>
+              </div>
             </div>
           </header>
-          <div class="bench-legend-bar" id="modalBenchmarkLegend" aria-label="对标分档图例"></div>
+          <div class="bench-legend-bar" id="modalBenchmarkLegend" aria-label="对标图例"></div>
           <div class="scope-plot modal-benchmark-plot" id="modalBenchmarkChart">
-            <div class="chart-empty mono">正在计算同龄起量对标位置…</div>
+            <div class="chart-empty mono">正在计算同龄成长曲线…</div>
           </div>
         </section>
       </div>
@@ -1124,6 +1136,6 @@
   <!-- HUD Toast Notifications Stack -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261129c"></script>
+  <script type="module" src="/static/app.js?v=20261129d"></script>
 </body>
 </html>
