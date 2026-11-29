@@ -1,4 +1,6 @@
 import asyncio
+import threading
+import time
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -13,6 +15,18 @@ from app.models import (
 )
 
 router = APIRouter(prefix="/api", tags=["accounts"])
+ACCOUNTS_CACHE_TTL_SEC = 15.0
+
+
+def _get_accounts_cache(request: Request) -> tuple[dict[str, Any], threading.Lock]:
+    cache = getattr(request.app.state, "accounts_list_cache", None)
+    lock = getattr(request.app.state, "accounts_list_cache_lock", None)
+    if cache is None or lock is None:
+        cache = {}
+        lock = threading.Lock()
+        request.app.state.accounts_list_cache = cache
+        request.app.state.accounts_list_cache_lock = lock
+    return cache, lock
 
 
 def _validate_uid(raw_uid: str) -> str:
@@ -40,19 +54,43 @@ async def list_accounts(request: Request, response: Response) -> AccountsListOut
     response.headers["Cache-Control"] = "no-store"
     db = request.app.state.db
     crawl_service = request.app.state.crawl_service
-    crawling_uid = crawl_service.crawling_uid
+    crawling_uid = crawl_service.crawling_uid or ""
+    acc_ver = (
+        db.get_accounts_version()
+        if hasattr(db, "get_accounts_version")
+        else getattr(db, "write_version", 0)
+    )
+    stamp = (acc_ver, crawling_uid)
+    cache, cache_lock = _get_accounts_cache(request)
+    now_mono = time.monotonic()
+
+    with cache_lock:
+        cached = cache.get("entry")
+        if cached is not None:
+            cached_stamp, cached_at, cached_out = cached
+            if cached_stamp == stamp and (now_mono - cached_at) < ACCOUNTS_CACHE_TTL_SEC:
+                return cached_out
 
     def _load() -> tuple[str, list[dict[str, Any]]]:
         with db.read_session():
             active_uid = db.get_setting("uid", "").strip()
-            accounts = db.get_accounts_summary(crawling_uid=crawling_uid)
+            accounts = db.get_accounts_summary(crawling_uid=crawling_uid or None)
             return active_uid, accounts
 
     active_uid, accounts = await asyncio.to_thread(_load)
-    return AccountsListOut(
+    result = AccountsListOut(
         active_uid=active_uid,
         accounts=[AccountSummary(**a) for a in accounts],
     )
+    end_ver = (
+        db.get_accounts_version()
+        if hasattr(db, "get_accounts_version")
+        else getattr(db, "write_version", 0)
+    )
+    if (end_ver, crawl_service.crawling_uid or "") == stamp:
+        with cache_lock:
+            cache["entry"] = (stamp, time.monotonic(), result)
+    return result
 
 
 def _schedule_account_bootstrap(

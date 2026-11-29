@@ -33,19 +33,22 @@ import {
 const THEME_STORAGE_KEY = "bilipulse_theme";
 const ACTIVE_UID_STORAGE_KEY = "bilipulse_active_uid";
 const DEMO_PULSE_INTERVAL_MS = 3500;
-const REAL_POLL_INTERVAL_MS = 30000;
+const REAL_POLL_INTERVAL_MS = 60000;
 const FALLBACK_POLL_INTERVAL_MS = 10000;
 const LIVE_SYNC_DEBOUNCE_MS = 220;
+const ACCOUNTS_REFRESH_DEBOUNCE_MS = 3500;
 const FOCUS_SYNC_MIN_GAP_MS = 3000;
 const LEADERBOARD_PAGE_SIZE = 50;
 const DASHBOARD_CHART_MAX_POINTS = 480;
 const DASHBOARD_CACHE_MAX_ENTRIES = 24;
-const CACHE_SOFT_TTL_MS = 120000;
+const CACHE_SOFT_TTL_MS = 180000;
 const ACCOUNT_PREFETCH_DELAY_MS = 85;
 const ACCOUNT_SWITCH_LOADING_DELAY_MS = 120;
 const VIDEO_HISTORY_CACHE_MAX_ENTRIES = 64;
-const VIDEO_PREFETCH_DELAY_MS = 85;
+const VIDEO_PREFETCH_DELAY_MS = 120;
 const VIDEO_MODAL_LOADING_DELAY_MS = 95;
+const VIDEO_BENCH_CACHE_FRESH_MS = 60000;
+const VIDEO_BENCH_CACHE_STALE_MS = 180000;
 
 const PERSONAL_EARNINGS_UID = "3690980052044072";
 const PERSONAL_EARNINGS_DEFAULT_PERIOD = "2026-p1";
@@ -78,6 +81,7 @@ const state = {
   accountPrefetch: null,
   videoHistoryPrefetchTimer: null,
   videoHistoryPrefetch: null,
+  videoBenchPrefetch: null,
   snapshotCache: new Map(),
   dashboardCache: new Map(),
   videoHistoryCache: new Map(),
@@ -1740,6 +1744,10 @@ function cancelPendingVideoHistoryPrefetch() {
     state.videoHistoryPrefetch.controller.abort();
   }
   state.videoHistoryPrefetch = null;
+  if (state.videoBenchPrefetch?.controller) {
+    state.videoBenchPrefetch.controller.abort();
+  }
+  state.videoBenchPrefetch = null;
 }
 
 function renderAccountPill(settings) {
@@ -4046,6 +4054,99 @@ function paintModalBenchmarkPayload(payload) {
   });
 }
 
+function prefetchVideoOnPointerDown(bvid) {
+  const cleanBvid = String(bvid || "").trim();
+  if (!cleanBvid || state.demoMode || state.modalBvid === cleanBvid) return;
+
+  const targetHours = Math.max(0, Math.round(Number(state.hours ?? 24)));
+  const cachedHist = getCachedVideoHistory(cleanBvid, targetHours);
+  if (
+    !cachedHist?.isFresh &&
+    !(
+      state.videoHistoryPrefetch &&
+      state.videoHistoryPrefetch.bvid === cleanBvid &&
+      state.videoHistoryPrefetch.hours === targetHours
+    )
+  ) {
+    if (state.videoHistoryPrefetchTimer) {
+      clearTimeout(state.videoHistoryPrefetchTimer);
+      state.videoHistoryPrefetchTimer = null;
+    }
+    if (state.videoHistoryPrefetch?.controller) {
+      state.videoHistoryPrefetch.controller.abort();
+    }
+    const histController = new AbortController();
+    const histPromise = fetchVideoHistoryPayload(cleanBvid, targetHours, {
+      priority: "high",
+      signal: histController.signal,
+    })
+      .catch(() => null)
+      .finally(() => {
+        if (state.videoHistoryPrefetch?.controller === histController) {
+          state.videoHistoryPrefetch = null;
+        }
+      });
+    state.videoHistoryPrefetch = {
+      bvid: cleanBvid,
+      hours: targetHours,
+      controller: histController,
+      promise: histPromise,
+    };
+  }
+
+  const uid = getVideoHistoryCacheUid(cleanBvid);
+  const stamp = getUidCacheStamp(uid);
+  const benchKey = `bench::${cleanBvid}::auto`;
+  const cachedBench = state.launchBenchmarkCache.get(benchKey);
+  const benchFresh =
+    Boolean(cachedBench) &&
+    cachedBench.stamp === stamp &&
+    Date.now() - cachedBench.fetchedAt < VIDEO_BENCH_CACHE_FRESH_MS;
+  if (
+    !benchFresh &&
+    !(
+      state.videoBenchPrefetch &&
+      state.videoBenchPrefetch.bvid === cleanBvid &&
+      state.videoBenchPrefetch.hours === null
+    )
+  ) {
+    if (state.videoBenchPrefetch?.controller) {
+      state.videoBenchPrefetch.controller.abort();
+    }
+    const benchController = new AbortController();
+    const benchPromise = apiFetch(`/api/videos/${encodeURIComponent(cleanBvid)}/launch-benchmark`, {
+      signal: benchController.signal,
+      timeoutMs: 15000,
+    })
+      .then((payload) => {
+        if (payload) {
+          state.launchBenchmarkCache.set(benchKey, {
+            payload,
+            fetchedAt: Date.now(),
+            stamp: getUidCacheStamp(payload.uid || uid),
+          });
+          if (state.launchBenchmarkCache.size > 64) {
+            const oldestKey = state.launchBenchmarkCache.keys().next().value;
+            if (oldestKey !== undefined) state.launchBenchmarkCache.delete(oldestKey);
+          }
+        }
+        return payload;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (state.videoBenchPrefetch?.controller === benchController) {
+          state.videoBenchPrefetch = null;
+        }
+      });
+    state.videoBenchPrefetch = {
+      bvid: cleanBvid,
+      hours: null,
+      controller: benchController,
+      promise: benchPromise,
+    };
+  }
+}
+
 async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } = {}) {
   const chartEl = document.getElementById("modalBenchmarkChart");
   if (!bvid || !chartEl) return;
@@ -4069,18 +4170,40 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
     return;
   }
 
+  // Reuse matching in-flight pointerdown prefetch if available
+  let reusedBenchPrefetch = null;
+  if (
+    state.videoBenchPrefetch &&
+    state.videoBenchPrefetch.bvid === bvid &&
+    state.videoBenchPrefetch.hours === hours
+  ) {
+    reusedBenchPrefetch = state.videoBenchPrefetch;
+    state.videoBenchPrefetch = null;
+  } else if (state.videoBenchPrefetch) {
+    state.videoBenchPrefetch.controller?.abort();
+    state.videoBenchPrefetch = null;
+  }
+
+  const uid = getVideoHistoryCacheUid(bvid);
+  const currentStamp = getUidCacheStamp(uid);
   const cacheKey = `bench::${bvid}::${hours == null ? "auto" : Number(hours).toFixed(1)}`;
   const cached = !silent ? state.launchBenchmarkCache.get(cacheKey) : null;
   const nowMs = Date.now();
   let paintedFromCache = false;
-  if (cached && nowMs - cached.fetchedAt < 30000) {
+  if (cached && nowMs - cached.fetchedAt < VIDEO_BENCH_CACHE_STALE_MS) {
     paintedFromCache = true;
     requestAnimationFrame(() => {
       if (state.modalBvid === bvid && reqId === state.modalBenchReqSeq) {
         paintModalBenchmarkPayload(cached.payload);
       }
     });
-    if (nowMs - cached.fetchedAt < 15000) {
+    const isFresh =
+      cached.stamp === currentStamp &&
+      nowMs - cached.fetchedAt < VIDEO_BENCH_CACHE_FRESH_MS;
+    if (isFresh) {
+      if (reusedBenchPrefetch?.controller) {
+        reusedBenchPrefetch.controller.abort();
+      }
       return;
     }
   }
@@ -4090,24 +4213,40 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
     chartEl.innerHTML = '<div class="chart-empty mono">正在计算同龄起量对标位置…</div>';
   }
 
-  const controller = new AbortController();
+  const controller = reusedBenchPrefetch ? reusedBenchPrefetch.controller : new AbortController();
   state.modalBenchAbortController = controller;
   try {
     const qs = hours != null ? `?hours=${encodeURIComponent(String(hours))}` : "";
     const url = `/api/videos/${encodeURIComponent(bvid)}/launch-benchmark${qs}`;
-    const payload = await apiFetch(url, { signal: controller.signal });
+    let payload = null;
+    if (reusedBenchPrefetch) {
+      payload = await reusedBenchPrefetch.promise;
+      if (!payload && !controller.signal.aborted) {
+        const retryController = new AbortController();
+        state.modalBenchAbortController = retryController;
+        payload = await apiFetch(url, { signal: retryController.signal, timeoutMs: 15000 });
+      }
+    } else {
+      payload = await apiFetch(url, { signal: controller.signal, timeoutMs: 15000 });
+    }
     const modal = document.getElementById("videoModal");
     if (state.modalBvid !== bvid || reqId !== state.modalBenchReqSeq) return;
     if (silent && (!modal || !modal.open)) return;
 
-    state.launchBenchmarkCache.set(cacheKey, { payload, fetchedAt: Date.now() });
-    if (state.launchBenchmarkCache.size > 64) {
-      const oldestKey = state.launchBenchmarkCache.keys().next().value;
-      if (oldestKey !== undefined) state.launchBenchmarkCache.delete(oldestKey);
+    if (payload) {
+      state.launchBenchmarkCache.set(cacheKey, {
+        payload,
+        fetchedAt: Date.now(),
+        stamp: getUidCacheStamp(payload.uid || uid),
+      });
+      if (state.launchBenchmarkCache.size > 64) {
+        const oldestKey = state.launchBenchmarkCache.keys().next().value;
+        if (oldestKey !== undefined) state.launchBenchmarkCache.delete(oldestKey);
+      }
     }
 
     requestAnimationFrame(() => {
-      if (state.modalBvid === bvid && reqId === state.modalBenchReqSeq) {
+      if (state.modalBvid === bvid && reqId === state.modalBenchReqSeq && payload) {
         paintModalBenchmarkPayload(payload);
       }
     });
@@ -6099,12 +6238,12 @@ async function refreshAccountsSummary() {
     state.accountsRefreshInFlight = false;
     if (state.accountsRefreshPending && !state.demoMode && !document.hidden) {
       state.accountsRefreshPending = false;
-      scheduleAccountsSummaryRefresh(1200);
+      scheduleAccountsSummaryRefresh(ACCOUNTS_REFRESH_DEBOUNCE_MS);
     }
   }
 }
 
-function scheduleAccountsSummaryRefresh(delayMs = 1200) {
+function scheduleAccountsSummaryRefresh(delayMs = ACCOUNTS_REFRESH_DEBOUNCE_MS) {
   if (state.demoMode) return;
   if (document.hidden) {
     state.liveSyncDirty = true;
@@ -6349,7 +6488,7 @@ function connectLiveEventStream() {
         state.dashboard.scheduler.crawling_uid = null;
         renderAccountSidebar();
       }
-      scheduleAccountsSummaryRefresh(1200);
+      scheduleAccountsSummaryRefresh(ACCOUNTS_REFRESH_DEBOUNCE_MS);
       return;
     }
 
@@ -6808,6 +6947,14 @@ function bindEvents(settingsValidator, accountValidator, zoneLookupValidator) {
     const trigger = ev.target.closest(".rank-row");
     if (trigger?.dataset.bvid) {
       scheduleVideoHistoryPrefetch(trigger.dataset.bvid);
+    }
+  });
+
+  overviewPanelEl?.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0 || ev.target.closest("a.bvid-link, a.bvid-pill")) return;
+    const trigger = ev.target.closest(".rank-row");
+    if (trigger?.dataset.bvid) {
+      prefetchVideoOnPointerDown(trigger.dataset.bvid);
     }
   });
 

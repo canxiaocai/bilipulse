@@ -55,6 +55,8 @@ def create_app(
         finally:
             event_bus.close_all()
             scheduler_mgr.shutdown()
+            if hasattr(active_db, "close"):
+                active_db.close()
 
     application = FastAPI(
         title="Bilibili Monitor",

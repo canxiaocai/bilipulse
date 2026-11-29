@@ -63,6 +63,11 @@ class SchedulerManager:
                 self._safe_prune_snapshots(),
                 name="startup_snapshot_retention",
             )
+        if hasattr(self.db, "warm_launch_profiles_batch"):
+            self.spawn_background_task(
+                self._safe_warm_launch_profiles(initial_delay_sec=5.0),
+                name="startup_launch_profile_warm",
+            )
 
         # Run initial background crawl on startup for enabled accounts lacking any snapshot
         enabled_accounts = self.db.get_enabled_accounts()
@@ -131,6 +136,39 @@ class SchedulerManager:
             raise
         except Exception:
             logger.exception("Scheduled snapshot retention task failed")
+        if hasattr(self.db, "warm_launch_profiles_batch"):
+            await self._safe_warm_launch_profiles(initial_delay_sec=0.0, max_batches=12)
+
+    async def _safe_warm_launch_profiles(
+        self,
+        *,
+        initial_delay_sec: float = 0.0,
+        batch_size: int = 20,
+        max_batches: int = 60,
+    ) -> None:
+        """Gently backfill settled video launch profiles in small batches so clicks never hit cold HDD."""
+        if not hasattr(self.db, "warm_launch_profiles_batch"):
+            return
+        try:
+            if initial_delay_sec > 0:
+                await asyncio.sleep(initial_delay_sec)
+            total_built = 0
+            for _ in range(max_batches):
+                built = await asyncio.to_thread(
+                    self.db.warm_launch_profiles_batch,
+                    batch_size=batch_size,
+                    peer_days=90,
+                )
+                total_built += built
+                if built < batch_size:
+                    break
+                await asyncio.sleep(0.25)
+            if total_built > 0:
+                logger.info("Warmed %d settled video launch profile(s)", total_built)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Background launch profile warming failed")
 
     def _ensure_retention_job(self) -> None:
         if not self._started or not hasattr(self.db, "prune_old_snapshots"):

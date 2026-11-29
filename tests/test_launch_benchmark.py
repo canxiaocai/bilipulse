@@ -290,3 +290,176 @@ def test_launch_curve_db_and_api(tmp_path: Path):
         assert r404.status_code == 404
 
 
+def test_launch_profile_exact_parity_and_warming(tmp_path: Path):
+    db = Database(db_path=tmp_path / "profile_parity.db")
+    now_ts = int(time.time())
+    uid = _seed_launch_benchmark_db(db, now_ts)
+
+    # Also add pulse snapshots with flat runs to exercise lossless compression
+    with db.connection() as conn:
+        pub_hit1 = now_ts - 6 * 86400
+        for mins in (60, 70, 80, 90, 120, 420, 480):
+            conn.execute(
+                """
+                INSERT INTO video_pulse_snapshots (
+                    uid, bvid, collected_at, collected_at_ts, online_count, online_raw, play_count, like_count
+                ) VALUES (?, 'BV1hit1', '2026-11-23T00:00:00+08:00', ?, ?, ?, ?, ?)
+                """,
+                (uid, pub_hit1 + mins * 60, 18 if mins < 400 else 55, "19", 3000 if mins <= 120 else 11000, 300),
+            )
+
+    # Verify unused idx_video_pulse_uid_ts is not present
+    with db.read_connection() as conn:
+        idx_names = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_video_pulse_uid_ts" not in idx_names
+
+    # Warm settled profiles in batch (BV1low1 is exactly 72h old < 75h settle pad; BV1new is 7.5h)
+    warmed = db.warm_launch_profiles_batch(batch_size=10, peer_days=90, now_ts=now_ts)
+    assert warmed == 4  # BV1legacy + BV1hit1 + BV1hit2 + BV1mid1
+    assert db.warm_launch_profiles_batch(batch_size=10, peer_days=90, now_ts=now_ts) == 0
+
+    with db.read_connection() as conn:
+        profile_bvids = {
+            r[0]
+            for r in conn.execute("SELECT bvid FROM video_launch_profiles").fetchall()
+        }
+        assert {"BV1legacy", "BV1hit1", "BV1hit2", "BV1mid1"}.issubset(profile_bvids)
+        assert "BV1new" not in profile_bvids
+
+        # Verify bit-exact parity between profile evaluation and direct SQL queries across many hours
+        for check_h in (1.5, 6.0, 7.5, 12.0, 24.0, 48.0, 72.0):
+            tol = 1800 if check_h <= 3.0 else (3600 if check_h <= 12.0 else 7200)
+            for bvid, pub in [
+                ("BV1hit1", now_ts - 6 * 86400),
+                ("BV1hit2", now_ts - 5 * 86400),
+                ("BV1mid1", now_ts - 4 * 86400),
+            ]:
+                target_ts = pub + int(round(check_h * 3600))
+                direct_res = db._query_video_checkpoint_metrics(
+                    conn, bvid, pub, target_ts, now_ts, tol
+                )
+                prof = db._load_launch_profiles_batch(conn, [(bvid, pub)])[bvid]
+                prof_res = db._eval_launch_profile_checkpoint(
+                    prof, pub, target_ts, now_ts, tol
+                )
+                assert prof_res == direct_res, f"Mismatch for {bvid} @ {check_h}h: {prof_res} != {direct_res}"
+
+    # Verify deleting stale videos also cleans up video_launch_profiles
+    db.delete_stale_videos(uid, {"BV1new", "BV1hit1", "BV1hit2", "BV1low1", "BV1legacy"})
+    with db.read_connection() as conn:
+        remaining = {
+            r[0]
+            for r in conn.execute("SELECT bvid FROM video_launch_profiles").fetchall()
+        }
+        assert "BV1mid1" not in remaining
+    db.close()
+
+
+def test_scoped_cache_invalidation_and_read_pool(tmp_path: Path):
+    db = Database(db_path=tmp_path / "scoped_cache.db", read_pool_size=2, read_cache_kb=4000)
+    now_ts = int(time.time())
+    uid_a = _seed_launch_benchmark_db(db, now_ts)
+    uid_b = "999999"
+    db.create_account(uid_b, account_name="其他账号", enabled=True, set_active=False)
+    db.upsert_videos(
+        uid_b,
+        [
+            {
+                "bvid": "BV1other1",
+                "aid": 99,
+                "title": "其他账号视频",
+                "pubdate": now_ts - 3600,
+                "duration": 60,
+                "play_count": 500,
+                "like_count": 50,
+            }
+        ],
+    )
+
+    # Verify persistent read connection pool reuses connection
+    with db.read_connection() as c1:
+        id1 = id(c1)
+    with db.read_connection() as c2:
+        id2 = id(c2)
+    assert id1 == id2
+
+    hist_calls = 0
+    bench_calls = 0
+    orig_hist = db.get_video_history_with_meta
+    orig_bench = db.get_video_launch_benchmark
+
+    def _counted_hist(*args, **kwargs):
+        nonlocal hist_calls
+        hist_calls += 1
+        return orig_hist(*args, **kwargs)
+
+    def _counted_bench(*args, **kwargs):
+        nonlocal bench_calls
+        bench_calls += 1
+        return orig_bench(*args, **kwargs)
+
+    db.get_video_history_with_meta = _counted_hist  # type: ignore[method-assign]
+    db.get_video_launch_benchmark = _counted_bench  # type: ignore[method-assign]
+
+    app = create_app(database=db, enable_scheduler=False)
+    with TestClient(app) as client:
+        # 1. Cold fetches populate caches
+        r1 = client.get("/api/videos/BV1new/history?hours=24&max_points=320")
+        assert r1.status_code == 200
+        b1 = client.get("/api/videos/BV1new/launch-benchmark?hours=24")
+        assert b1.status_code == 200
+        assert hist_calls == 1
+        assert bench_calls == 1
+
+        # 2. Unrelated account crawl + event_bus tick must NOT bust BV1new's history or benchmark caches
+        app.state.event_bus.publish("crawl_started", uid=uid_b)
+        db.insert_snapshot(
+            uid=uid_b,
+            follower_count=1234,
+            following_count=10,
+            online_viewers_total=5,
+            video_count=1,
+            videos_succeeded=1,
+            extra_metrics={},
+            status="success",
+            error_message=None,
+            duration_ms=100,
+            video_online_items=[
+                {"bvid": "BV1other1", "online_count": 5, "online_raw": "6", "play_count": 600, "like_count": 60}
+            ],
+        )
+        db.insert_video_pulse(
+            uid=uid_b,
+            video_online_items=[
+                {"bvid": "BV1other1", "online_count": 6, "online_raw": "7", "play_count": 610, "like_count": 61}
+            ],
+        )
+        app.state.event_bus.publish("snapshot", uid=uid_b)
+
+        r2 = client.get("/api/videos/BV1new/history?hours=24&max_points=320")
+        b2 = client.get("/api/videos/BV1new/launch-benchmark?hours=24")
+        assert r2.status_code == 200
+        assert b2.status_code == 200
+        assert hist_calls == 1, "Unrelated account crawl must not invalidate BV1new history cache"
+        assert bench_calls == 1, "Unrelated account crawl must not invalidate BV1new benchmark cache"
+
+        # 3. Updating BV1new itself MUST immediately invalidate its history & benchmark caches
+        db.insert_video_pulse(
+            uid=uid_a,
+            video_online_items=[
+                {"bvid": "BV1new", "online_count": 42, "online_raw": "43", "play_count": 3500, "like_count": 500}
+            ],
+        )
+        r3 = client.get("/api/videos/BV1new/history?hours=24&max_points=320")
+        b3 = client.get("/api/videos/BV1new/launch-benchmark?hours=24")
+        assert r3.status_code == 200
+        assert b3.status_code == 200
+        assert hist_calls == 2
+        assert bench_calls == 2
+        assert r3.json()["history"][-1]["online_count"] == 42
+
+
+

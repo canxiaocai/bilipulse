@@ -4702,8 +4702,9 @@ def test_account_switch_fast_dashboard_and_non_invalidating_activate(tmp_path: P
     assert "idx_videos_uid_play_online" in vid_indexes
 
     with TestClient(app) as client:
-        # 1) Lightweight dashboard for account switching: single read connection, capped top_videos, downsampled 4-field snapshots, no accounts scan
+        # 1) Lightweight dashboard for account switching: single pooled read session, capped top_videos, downsampled 4-field snapshots, no accounts scan
         with (
+            patch.object(db, "_acquire_read_connection", wraps=db._acquire_read_connection) as spy_acq,
             patch.object(db, "_open_read_connection", wraps=db._open_read_connection) as spy_open,
             patch.object(db, "get_accounts_summary", wraps=db.get_accounts_summary) as spy_accs,
         ):
@@ -4711,7 +4712,8 @@ def test_account_switch_fast_dashboard_and_non_invalidating_activate(tmp_path: P
                 "/api/dashboard?hours=0&uid=60002&max_points=24&video_limit=5&include_accounts=false"
             )
             assert resp.status_code == 200
-            assert spy_open.call_count == 1
+            assert spy_acq.call_count == 1
+            assert spy_open.call_count <= 1
             assert spy_accs.call_count == 0
 
         body = resp.json()

@@ -14,15 +14,18 @@ router = APIRouter(prefix="/api", tags=["dashboard"])
 
 SSE_HEARTBEAT_SECONDS = 20.0
 DASHBOARD_CACHE_MAX_ENTRIES = 32
-DASHBOARD_CACHE_TTL_SEC = 15.0
+DASHBOARD_CACHE_TTL_SEC = 20.0
 SNAPSHOTS_CACHE_MAX_ENTRIES = 64
-SNAPSHOTS_WINDOW_CACHE_TTL_SEC = 15.0
-SNAPSHOTS_ALL_CACHE_TTL_SEC = 60.0
+SNAPSHOTS_WINDOW_CACHE_TTL_SEC = 60.0
+SNAPSHOTS_ALL_CACHE_TTL_SEC = 300.0
+VIDEOS_CACHE_MAX_ENTRIES = 24
+VIDEOS_CACHE_TTL_SEC = 60.0
 VIDEO_HISTORY_CACHE_MAX_ENTRIES = 256
-VIDEO_HISTORY_WINDOW_CACHE_TTL_SEC = 20.0
-VIDEO_HISTORY_ALL_CACHE_TTL_SEC = 120.0
-LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES = 128
-LAUNCH_BENCHMARK_CACHE_TTL_SEC = 30.0
+VIDEO_HISTORY_WINDOW_CACHE_TTL_SEC = 180.0
+VIDEO_HISTORY_ALL_CACHE_TTL_SEC = 600.0
+LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES = 192
+LAUNCH_BENCHMARK_CACHE_TTL_SEC = 180.0
+LAUNCH_BENCHMARK_SAME_AGE_BUCKET_SEC = 180
 
 
 def _get_named_cache(
@@ -56,8 +59,34 @@ def _get_snapshots_cache(request: Request) -> tuple[OrderedDict[Any, Any], threa
     return _get_named_cache(request, "snapshots_cache", "snapshots_cache_lock")
 
 
-def _dashboard_cache_stamp(request: Request) -> tuple[Any, ...]:
-    event_bus = getattr(request.app.state, "event_bus", None)
+def _get_videos_cache(request: Request) -> tuple[OrderedDict[Any, Any], threading.Lock]:
+    return _get_named_cache(request, "videos_cache", "videos_cache_lock")
+
+
+def _db_bvid_version(db: Any, bvid: str) -> Any:
+    if hasattr(db, "get_bvid_version"):
+        return db.get_bvid_version(bvid)
+    return getattr(db, "write_version", 0)
+
+
+def _db_uid_version(db: Any, uid: str) -> Any:
+    if hasattr(db, "get_uid_version"):
+        return db.get_uid_version(uid)
+    return getattr(db, "write_version", 0)
+
+
+def _db_accounts_version(db: Any) -> Any:
+    if hasattr(db, "get_accounts_version"):
+        return db.get_accounts_version()
+    return getattr(db, "write_version", 0)
+
+
+def _dashboard_cache_stamp(
+    request: Request,
+    *,
+    resolved_uid: Optional[str] = None,
+    include_accounts: bool = True,
+) -> tuple[Any, ...]:
     db = request.app.state.db
     crawl_service = request.app.state.crawl_service
     scheduler_mgr = request.app.state.scheduler
@@ -71,9 +100,15 @@ def _dashboard_cache_stamp(request: Request) -> tuple[Any, ...]:
         if job and job.next_run_time:
             next_run_iso = job.next_run_time.isoformat()
     bjt_day = int(time.time() + 28800) // 86400
+    uid_ver = (
+        _db_uid_version(db, resolved_uid)
+        if resolved_uid is not None
+        else getattr(db, "write_version", 0)
+    )
+    acc_ver = _db_accounts_version(db) if include_accounts else 0
     return (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
+        uid_ver,
+        acc_ver,
         bool(crawl_service.is_crawling),
         crawl_service.crawling_uid or "",
         sched_running,
@@ -178,7 +213,6 @@ async def get_dashboard(
     def _assemble_dashboard() -> DashboardSummary:
         with db.read_session():
             admin_auth = AdminAuthStatus(**get_admin_status_payload(request))
-            stamp = _dashboard_cache_stamp(request)
             cache_key = (
                 target_uid,
                 hours,
@@ -193,9 +227,14 @@ async def get_dashboard(
             with cache_lock:
                 entry = cache.get(cache_key)
                 if entry is not None:
-                    cached_stamp, cached_at, cached_summary = entry
+                    cached_uid, cached_stamp, cached_at, cached_summary = entry
+                    expected_stamp = _dashboard_cache_stamp(
+                        request,
+                        resolved_uid=cached_uid,
+                        include_accounts=include_accounts,
+                    )
                     if (
-                        cached_stamp == stamp
+                        cached_stamp == expected_stamp
                         and (now_mono - cached_at) < DASHBOARD_CACHE_TTL_SEC
                     ):
                         cache.move_to_end(cache_key)
@@ -203,6 +242,11 @@ async def get_dashboard(
                     cache.pop(cache_key, None)
 
             resolved_uid = db.resolve_dashboard_uid(target_uid)
+            stamp = _dashboard_cache_stamp(
+                request,
+                resolved_uid=resolved_uid,
+                include_accounts=include_accounts,
+            )
             pub_settings = db.get_public_settings(uid=resolved_uid)
             active_uid = pub_settings["uid"]
             accounts = (
@@ -283,9 +327,14 @@ async def get_dashboard(
                     accounts=accounts,
                 )
 
-            if _dashboard_cache_stamp(request) == stamp:
+            end_stamp = _dashboard_cache_stamp(
+                request,
+                resolved_uid=resolved_uid,
+                include_accounts=include_accounts,
+            )
+            if end_stamp == stamp:
                 with cache_lock:
-                    cache[cache_key] = (stamp, time.monotonic(), summary)
+                    cache[cache_key] = (resolved_uid, stamp, time.monotonic(), summary)
                     cache.move_to_end(cache_key)
                     while len(cache) > DASHBOARD_CACHE_MAX_ENTRIES:
                         cache.popitem(last=False)
@@ -310,14 +359,9 @@ async def get_chart_snapshots(
     """Lightweight overview chart telemetry endpoint for fast time-window switching."""
     _apply_no_store_headers(request, response)
     db = request.app.state.db
-    event_bus = getattr(request.app.state, "event_bus", None)
     cache, cache_lock = _get_snapshots_cache(request)
 
     req_uid = uid.strip() if uid is not None else None
-    stamp = (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
-    )
     cache_key = (req_uid, hours, max_points)
     ttl_sec = (
         SNAPSHOTS_WINDOW_CACHE_TTL_SEC if hours > 0 else SNAPSHOTS_ALL_CACHE_TTL_SEC
@@ -327,44 +371,63 @@ async def get_chart_snapshots(
     with cache_lock:
         entry = cache.get(cache_key)
         if entry is not None:
-            cached_stamp, cached_at, cached_payload = entry
-            if cached_stamp == stamp and (now_mono - cached_at) < ttl_sec:
+            cached_uid, cached_stamp, cached_at, cached_payload = entry
+            current_stamp = (
+                _db_uid_version(db, cached_uid)
+                if req_uid is not None
+                else (_db_accounts_version(db), _db_uid_version(db, cached_uid))
+            )
+            if cached_stamp == current_stamp and (now_mono - cached_at) < ttl_sec:
                 cache.move_to_end(cache_key)
                 return cached_payload
             cache.pop(cache_key, None)
 
-    def _load() -> dict[str, Any]:
+    def _load() -> tuple[str, Any, dict[str, Any]]:
         with db.read_session():
             target_uid = db.resolve_dashboard_uid(req_uid)
+            start_stamp = (
+                _db_uid_version(db, target_uid)
+                if req_uid is not None
+                else (_db_accounts_version(db), _db_uid_version(db, target_uid))
+            )
             if not target_uid:
-                return {
-                    "uid": "",
-                    "hours": hours,
-                    "snapshots": [],
-                    "downsampled": False,
-                    "total_in_window": 0,
-                }
+                return (
+                    "",
+                    start_stamp,
+                    {
+                        "uid": "",
+                        "hours": hours,
+                        "snapshots": [],
+                        "downsampled": False,
+                        "total_in_window": 0,
+                    },
+                )
             snapshots, downsampled, total_in_window = db.get_chart_snapshots(
                 target_uid,
                 since_hours=hours if hours > 0 else None,
                 max_points=max_points,
             )
-            return {
-                "uid": target_uid,
-                "hours": hours,
-                "snapshots": snapshots,
-                "downsampled": downsampled,
-                "total_in_window": total_in_window,
-            }
+            return (
+                target_uid,
+                start_stamp,
+                {
+                    "uid": target_uid,
+                    "hours": hours,
+                    "snapshots": snapshots,
+                    "downsampled": downsampled,
+                    "total_in_window": total_in_window,
+                },
+            )
 
-    payload = await asyncio.to_thread(_load)
+    target_uid, stamp, payload = await asyncio.to_thread(_load)
     end_stamp = (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
+        _db_uid_version(db, target_uid)
+        if req_uid is not None
+        else (_db_accounts_version(db), _db_uid_version(db, target_uid))
     )
     if end_stamp == stamp:
         with cache_lock:
-            cache[cache_key] = (stamp, time.monotonic(), payload)
+            cache[cache_key] = (target_uid, stamp, time.monotonic(), payload)
             cache.move_to_end(cache_key)
             while len(cache) > SNAPSHOTS_CACHE_MAX_ENTRIES:
                 cache.popitem(last=False)
@@ -383,18 +446,53 @@ async def get_videos(
 ) -> dict[str, Any]:
     _apply_no_store_headers(request, response)
     db = request.app.state.db
+    req_uid = uid.strip() if uid is not None else None
+    cache, cache_lock = _get_videos_cache(request)
+    cache_key = (req_uid, bool(lightweight))
+    now_mono = time.monotonic()
 
-    def _load() -> dict[str, Any]:
+    with cache_lock:
+        entry = cache.get(cache_key)
+        if entry is not None:
+            cached_uid, cached_stamp, cached_at, cached_payload = entry
+            current_stamp = (
+                _db_uid_version(db, cached_uid)
+                if req_uid is not None
+                else (_db_accounts_version(db), _db_uid_version(db, cached_uid))
+            )
+            if cached_stamp == current_stamp and (now_mono - cached_at) < VIDEOS_CACHE_TTL_SEC:
+                cache.move_to_end(cache_key)
+                return cached_payload
+            cache.pop(cache_key, None)
+
+    def _load() -> tuple[str, Any, dict[str, Any]]:
         with db.read_session():
-            target_uid = db.resolve_dashboard_uid(uid)
+            target_uid = db.resolve_dashboard_uid(req_uid)
+            start_stamp = (
+                _db_uid_version(db, target_uid)
+                if req_uid is not None
+                else (_db_accounts_version(db), _db_uid_version(db, target_uid))
+            )
             if not target_uid:
-                return {"uid": "", "videos": []}
+                return "", start_stamp, {"uid": "", "videos": []}
             if lightweight:
                 videos, _ = db.get_dashboard_videos(target_uid, top_limit=None)
-                return {"uid": target_uid, "videos": videos}
-            return {"uid": target_uid, "videos": db.get_videos(target_uid)}
+                return target_uid, start_stamp, {"uid": target_uid, "videos": videos}
+            return target_uid, start_stamp, {"uid": target_uid, "videos": db.get_videos(target_uid)}
 
-    return await asyncio.to_thread(_load)
+    target_uid, stamp, payload = await asyncio.to_thread(_load)
+    end_stamp = (
+        _db_uid_version(db, target_uid)
+        if req_uid is not None
+        else (_db_accounts_version(db), _db_uid_version(db, target_uid))
+    )
+    if end_stamp == stamp:
+        with cache_lock:
+            cache[cache_key] = (target_uid, stamp, time.monotonic(), payload)
+            cache.move_to_end(cache_key)
+            while len(cache) > VIDEOS_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+    return payload
 
 
 @router.get("/videos/{bvid}/history")
@@ -410,7 +508,6 @@ async def get_video_history(
 ) -> dict[str, Any]:
     _apply_no_store_headers(request, response)
     db = request.app.state.db
-    event_bus = getattr(request.app.state, "event_bus", None)
     cache, cache_lock = _get_video_history_cache(request)
 
     if hours is not None:
@@ -426,10 +523,7 @@ async def get_video_history(
         effective_max_points = max_points
         since_hours = None
 
-    stamp = (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
-    )
+    stamp = _db_bvid_version(db, bvid)
     cache_key = (bvid, hours, effective_limit, effective_max_points)
     ttl_sec = (
         VIDEO_HISTORY_WINDOW_CACHE_TTL_SEC
@@ -469,10 +563,7 @@ async def get_video_history(
         return rows, False
 
     history, downsampled = await asyncio.to_thread(_load)
-    end_stamp = (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
-    )
+    end_stamp = _db_bvid_version(db, bvid)
     if end_stamp == stamp:
         with cache_lock:
             cache[cache_key] = (stamp, time.monotonic(), history, downsampled)
@@ -509,26 +600,30 @@ async def get_video_launch_benchmark(
     """Compare a video's early launch metrics against same-account peers at the same post-pub age."""
     _apply_no_store_headers(request, response)
     db = request.app.state.db
-    event_bus = getattr(request.app.state, "event_bus", None)
     cache, cache_lock = _get_launch_benchmark_cache(request)
 
     normalized_hours = round(float(hours), 1) if hours is not None else None
-    stamp = (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
-        int(time.time()) // 60 if normalized_hours is None else 0,
-    )
+    age_bucket = int(time.time()) // LAUNCH_BENCHMARK_SAME_AGE_BUCKET_SEC if normalized_hours is None else 0
     cache_key = (bvid, normalized_hours, days)
     now_mono = time.monotonic()
 
     with cache_lock:
         entry = cache.get(cache_key)
         if entry is not None:
-            cached_stamp, cached_at, cached_payload = entry
-            if cached_stamp == stamp and (now_mono - cached_at) < LAUNCH_BENCHMARK_CACHE_TTL_SEC:
+            cached_uid, cached_stamp, cached_at, cached_payload = entry
+            current_stamp = (
+                _db_uid_version(db, cached_uid),
+                _db_bvid_version(db, bvid),
+                age_bucket,
+            )
+            if cached_stamp == current_stamp and (now_mono - cached_at) < LAUNCH_BENCHMARK_CACHE_TTL_SEC:
                 cache.move_to_end(cache_key)
                 return cached_payload
             cache.pop(cache_key, None)
+
+    known_uid = db.get_video_uid_cached(bvid) if hasattr(db, "get_video_uid_cached") else None
+    pre_bvid_ver = _db_bvid_version(db, bvid)
+    pre_uid_ver = _db_uid_version(db, known_uid) if known_uid else None
 
     def _load() -> Optional[dict[str, Any]]:
         return db.get_video_launch_benchmark(bvid, hours=normalized_hours, peer_days=days)
@@ -537,14 +632,13 @@ async def get_video_launch_benchmark(
     if payload is None:
         raise HTTPException(status_code=404, detail="未找到该视频记录")
 
-    end_stamp = (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
-        int(time.time()) // 60 if normalized_hours is None else 0,
-    )
-    if end_stamp == stamp:
+    resolved_uid = str(payload.get("uid") or "")
+    post_uid_ver = _db_uid_version(db, resolved_uid)
+    post_bvid_ver = _db_bvid_version(db, bvid)
+    if post_bvid_ver == pre_bvid_ver and (pre_uid_ver is None or post_uid_ver == pre_uid_ver):
+        end_stamp = (post_uid_ver, post_bvid_ver, age_bucket)
         with cache_lock:
-            cache[cache_key] = (stamp, time.monotonic(), payload)
+            cache[cache_key] = (resolved_uid, end_stamp, time.monotonic(), payload)
             cache.move_to_end(cache_key)
             while len(cache) > LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES:
                 cache.popitem(last=False)
@@ -573,25 +667,29 @@ async def get_video_launch_curve(
     """Return time-axis (0h..horizon) play growth curve vs same-account historical P25-P75 & hit bands."""
     _apply_no_store_headers(request, response)
     db = request.app.state.db
-    event_bus = getattr(request.app.state, "event_bus", None)
     cache, cache_lock = _get_launch_benchmark_cache(request)
 
-    stamp = (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
-        int(time.time()) // 60,
-    )
+    age_bucket = int(time.time()) // LAUNCH_BENCHMARK_SAME_AGE_BUCKET_SEC
     cache_key = ("curve", bvid, horizon_hours, days)
     now_mono = time.monotonic()
 
     with cache_lock:
         entry = cache.get(cache_key)
         if entry is not None:
-            cached_stamp, cached_at, cached_payload = entry
-            if cached_stamp == stamp and (now_mono - cached_at) < LAUNCH_BENCHMARK_CACHE_TTL_SEC:
+            cached_uid, cached_stamp, cached_at, cached_payload = entry
+            current_stamp = (
+                _db_uid_version(db, cached_uid),
+                _db_bvid_version(db, bvid),
+                age_bucket,
+            )
+            if cached_stamp == current_stamp and (now_mono - cached_at) < LAUNCH_BENCHMARK_CACHE_TTL_SEC:
                 cache.move_to_end(cache_key)
                 return cached_payload
             cache.pop(cache_key, None)
+
+    known_uid = db.get_video_uid_cached(bvid) if hasattr(db, "get_video_uid_cached") else None
+    pre_bvid_ver = _db_bvid_version(db, bvid)
+    pre_uid_ver = _db_uid_version(db, known_uid) if known_uid else None
 
     def _load() -> Optional[dict[str, Any]]:
         return db.get_video_launch_curve(bvid, horizon_hours=horizon_hours, peer_days=days)
@@ -600,14 +698,13 @@ async def get_video_launch_curve(
     if payload is None:
         raise HTTPException(status_code=404, detail="未找到该视频记录")
 
-    end_stamp = (
-        event_bus.revision if event_bus is not None else 0,
-        getattr(db, "write_version", 0),
-        int(time.time()) // 60,
-    )
-    if end_stamp == stamp:
+    resolved_uid = str(payload.get("uid") or "")
+    post_uid_ver = _db_uid_version(db, resolved_uid)
+    post_bvid_ver = _db_bvid_version(db, bvid)
+    if post_bvid_ver == pre_bvid_ver and (pre_uid_ver is None or post_uid_ver == pre_uid_ver):
+        end_stamp = (post_uid_ver, post_bvid_ver, age_bucket)
         with cache_lock:
-            cache[cache_key] = (stamp, time.monotonic(), payload)
+            cache[cache_key] = (resolved_uid, end_stamp, time.monotonic(), payload)
             cache.move_to_end(cache_key)
             while len(cache) > LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES:
                 cache.popitem(last=False)
