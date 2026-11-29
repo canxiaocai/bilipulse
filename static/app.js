@@ -3971,7 +3971,10 @@ function renderModalBenchmarkHeader(payload) {
   }
   if (metaEl) {
     const peerCnt = Number(payload.peer_count || 0);
-    const parts = [`同账号 ${peerCnt} 支历史稿`];
+    const peerDays = Number(payload.peer_days ?? 90);
+    const scopeLabel =
+      peerDays === 90 ? "近3个月" : peerDays > 0 ? `近${peerDays}天` : "全部";
+    const parts = [`${scopeLabel}同账号 ${peerCnt} 支历史稿`];
     if (!payload.target_has_birth_tracking) {
       parts.push("本稿早于监控起点，仅展示历史对标");
     } else if (!payload.target_reached_checkpoint) {
@@ -4053,7 +4056,7 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
   state.modalBenchAbortController = controller;
   try {
     const qs = hours != null ? `?hours=${encodeURIComponent(String(hours))}` : "";
-    const payload = await apiRequest(
+    const payload = await apiFetch(
       `/api/videos/${encodeURIComponent(bvid)}/launch-benchmark${qs}`,
       { signal: controller.signal }
     );

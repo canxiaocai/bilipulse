@@ -1385,6 +1385,7 @@ export function getDemoVideoLaunchBenchmark(stateOrDataset, bvid, hours = null) 
     account_name: ds.settings?.account_name || "示例账号",
     hours: resolvedHours,
     mode,
+    peer_days: 90,
     target_age_hours: target.age_hours,
     target_has_birth_tracking: true,
     target_reached_checkpoint: target.reached_checkpoint,

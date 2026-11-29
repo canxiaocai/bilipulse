@@ -3498,10 +3498,12 @@ class Database:
         bvid: str,
         hours: Optional[float] = None,
         max_peers: int = 60,
+        peer_days: int = 90,
         now_ts: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
         """Compare a video's early launch metrics against same-account peers tracked from birth."""
         now_epoch = int(now_ts if now_ts is not None else time.time())
+        resolved_peer_days = max(0, int(peer_days))
         with self.read_connection() as conn:
             target_row = conn.execute(
                 """
@@ -3557,6 +3559,12 @@ class Database:
 
             tol_sec = 1800 if resolved_hours <= 3.0 else (3600 if resolved_hours <= 12.0 else 7200)
             birth_cutoff_ts = max(0, monitoring_started_ts - 3600) if monitoring_started_ts > 0 else 0
+            recent_cutoff_ts = (
+                max(0, now_epoch - resolved_peer_days * 86400)
+                if resolved_peer_days > 0
+                else 0
+            )
+            peer_pub_cutoff_ts = max(birth_cutoff_ts, recent_cutoff_ts)
 
             def _build_entry(row: sqlite3.Row, *, is_target: bool) -> Optional[dict[str, Any]]:
                 v_bvid = str(row["bvid"])
@@ -3644,7 +3652,7 @@ class Database:
                 ORDER BY pubdate DESC
                 LIMIT ?
                 """,
-                (uid, bvid, birth_cutoff_ts, max(10, int(max_peers) * 2)),
+                (uid, bvid, peer_pub_cutoff_ts, max(10, int(max_peers) * 2)),
             ).fetchall()
 
             peers: list[dict[str, Any]] = []
@@ -3713,6 +3721,7 @@ class Database:
             "account_name": account_name,
             "hours": resolved_hours,
             "mode": mode,
+            "peer_days": resolved_peer_days,
             "target_age_hours": round(target_age_hours, 1),
             "target_has_birth_tracking": target_has_birth and target_entry is not None,
             "target_reached_checkpoint": bool(target_entry and target_entry["reached_checkpoint"]),

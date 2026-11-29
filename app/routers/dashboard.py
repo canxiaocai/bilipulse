@@ -499,6 +499,12 @@ async def get_video_launch_benchmark(
         le=168.0,
         description="Post-publication checkpoint in hours; omit to auto-align with current video age",
     ),
+    days: int = Query(
+        default=90,
+        ge=0,
+        le=3650,
+        description="Peer lookback window in days; default 90 (recent 3 months), 0 for all",
+    ),
 ) -> dict[str, Any]:
     """Compare a video's early launch metrics against same-account peers at the same post-pub age."""
     _apply_no_store_headers(request, response)
@@ -512,7 +518,7 @@ async def get_video_launch_benchmark(
         getattr(db, "write_version", 0),
         int(time.time()) // 60 if normalized_hours is None else 0,
     )
-    cache_key = (bvid, normalized_hours)
+    cache_key = (bvid, normalized_hours, days)
     now_mono = time.monotonic()
 
     with cache_lock:
@@ -525,7 +531,7 @@ async def get_video_launch_benchmark(
             cache.pop(cache_key, None)
 
     def _load() -> Optional[dict[str, Any]]:
-        return db.get_video_launch_benchmark(bvid, hours=normalized_hours)
+        return db.get_video_launch_benchmark(bvid, hours=normalized_hours, peer_days=days)
 
     payload = await asyncio.to_thread(_load)
     if payload is None:

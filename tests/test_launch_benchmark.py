@@ -181,3 +181,63 @@ def test_launch_benchmark_api_endpoint(tmp_path: Path):
 
         r404 = client.get("/api/videos/BV1unknown/launch-benchmark")
         assert r404.status_code == 404
+
+
+def test_launch_benchmark_defaults_to_recent_90_days_peers(tmp_path: Path):
+    db = Database(db_path=tmp_path / "bench_90d.db")
+    now_ts = int(time.time())
+    uid = "10086"
+    db.create_account(uid, account_name="高产测试号", enabled=True, set_active=True)
+
+    # Monitoring started 150 days ago
+    mon_start = now_ts - 150 * 86400
+    with db.connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO account_snapshots (
+                uid, collected_at, collected_at_ts, follower_count, online_viewers_total,
+                video_count, videos_succeeded, status
+            ) VALUES (?, '2026-07-01T00:00:00+08:00', ?, 50000, 100, 3, 3, 'success')
+            """,
+            (uid, mon_start),
+        )
+        snap_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    old_pub = now_ts - 120 * 86400
+    recent_pub = now_ts - 10 * 86400
+    new_pub = now_ts - 8 * 3600
+    db.upsert_videos(
+        uid,
+        [
+            {"bvid": "BV1old120d", "aid": 1, "title": "120天前老稿", "pubdate": old_pub, "duration": 90, "play_count": 50000},
+            {"bvid": "BV1rec10d", "aid": 2, "title": "10天前近稿", "pubdate": recent_pub, "duration": 90, "play_count": 30000},
+            {"bvid": "BV1target8h", "aid": 3, "title": "8小时新稿", "pubdate": new_pub, "duration": 90, "play_count": 4000},
+        ],
+    )
+    with db.connection() as conn:
+        for bvid, pub, play, onl in [
+            ("BV1old120d", old_pub, 8000, 40),
+            ("BV1rec10d", recent_pub, 6000, 30),
+            ("BV1target8h", new_pub, 4000, 20),
+        ]:
+            conn.execute(
+                """
+                INSERT INTO video_online_snapshots (
+                    snapshot_id, bvid, collected_at_ts, online_count, online_raw, play_count, like_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (snap_id, bvid, pub + 8 * 3600, onl, str(onl + 1), play, int(play * 0.1)),
+            )
+
+    # Default (90 days) excludes the 120-day-old peer
+    res_90 = db.get_video_launch_benchmark("BV1target8h", hours=8.0, now_ts=now_ts)
+    assert res_90 is not None
+    assert res_90["peer_days"] == 90
+    assert [p["bvid"] for p in res_90["peers"]] == ["BV1rec10d"]
+
+    # Explicit peer_days=0 includes all tracked-from-birth peers
+    res_all = db.get_video_launch_benchmark("BV1target8h", hours=8.0, peer_days=0, now_ts=now_ts)
+    assert res_all is not None
+    assert res_all["peer_days"] == 0
+    assert {p["bvid"] for p in res_all["peers"]} == {"BV1rec10d", "BV1old120d"}
+
