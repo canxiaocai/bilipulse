@@ -253,22 +253,25 @@ def test_launch_curve_db_and_api(tmp_path: Path):
     assert res["peer_days"] == 90
     assert res["peer_count"] == 4
     assert res["target_has_birth_tracking"] is True
-    # Target curve starts at 0h and ends at live tip 7.5h
-    assert res["target_points"][0]["hour"] == 0.0
+    # Target real scatter points include 3h and live tip 7.5h
+    assert len(res["target_points"]) >= 2
     assert res["target_points"][-1]["hour"] == 7.5
     assert res["target_points"][-1]["play"] == 3100
-    # Band series includes 0h, 8h, and 24h with monotonic quantiles p25 <= p50 <= p75
-    by_h = {pt["hour"]: pt for pt in res["band_series"]}
-    assert 0.0 in by_h and 8.0 in by_h and 24.0 in by_h
-    assert by_h[8.0]["p25"] <= by_h[8.0]["p50"] <= by_h[8.0]["p75"]
-    assert by_h[24.0]["hit_p50"] >= by_h[24.0]["p50"]
+    # Each peer returns real sampled (hour, play, online) points + tier classification
+    peer_map = {p["bvid"]: p for p in res["peer_series"]}
+    assert set(peer_map.keys()) == {"BV1hit1", "BV1hit2", "BV1mid1", "BV1low1"}
+    assert peer_map["BV1hit1"]["tier"] == "hit"
+    assert peer_map["BV1hit1"]["points"][-1]["hour"] == 24.0
+    assert peer_map["BV1hit1"]["points"][-1]["play"] == 30000
+    assert res["summary"]["hit_count"] >= 1
+    assert res["thresholds"]["hit_play"] > res["thresholds"]["mid_play"]
 
-    # Legacy pre-monitoring video still returns band_series with target_has_birth_tracking=False
+    # Legacy pre-monitoring video still returns peer_series (all 5 birth-tracked videos) with target_has_birth_tracking=False
     res_legacy = db.get_video_launch_curve("BV1legacy", horizon_hours=48, now_ts=now_ts)
     assert res_legacy is not None
     assert res_legacy["target_has_birth_tracking"] is False
     assert res_legacy["target_points"] == []
-    assert len(res_legacy["band_series"]) >= 2
+    assert len(res_legacy["peer_series"]) == 5
 
     # API test
     app = create_app(database=db, enable_scheduler=False)
@@ -279,6 +282,7 @@ def test_launch_curve_db_and_api(tmp_path: Path):
         assert body["bvid"] == "BV1new"
         assert body["horizon_hours"] == 24
         assert body["peer_count"] == 4
+        assert len(body["peer_series"]) == 4
 
         r404 = client.get("/api/videos/BV1missing/launch-curve")
         assert r404.status_code == 404

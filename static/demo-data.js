@@ -1418,12 +1418,12 @@ export function getDemoVideoLaunchCurve(stateOrDataset, bvid, horizonHours = 48)
   const horizon = horizonHours <= 24 ? 24 : horizonHours <= 48 ? 48 : horizonHours <= 72 ? 72 : 168;
   const grid =
     horizon <= 24
-      ? [0, 1, 2, 4, 6, 8, 12, 16, 20, 24]
+      ? [1, 2, 4, 6, 8, 10, 12, 15, 18, 21, 24]
       : horizon <= 48
-        ? [0, 2, 4, 6, 8, 12, 16, 24, 32, 40, 48]
+        ? [1, 3, 6, 8, 12, 16, 20, 24, 30, 36, 42, 48]
         : horizon <= 72
-          ? [0, 2, 6, 12, 24, 36, 48, 60, 72]
-          : [0, 6, 12, 24, 48, 72, 96, 120, 144, 168];
+          ? [2, 6, 12, 18, 24, 30, 36, 48, 60, 72]
+          : [4, 12, 24, 36, 48, 72, 96, 120, 144, 168];
 
   const nowTs = Math.floor(Date.now() / 1000);
   const targetPub = Number(targetVid.pubdate || nowTs - 10 * 3600);
@@ -1433,40 +1433,49 @@ export function getDemoVideoLaunchCurve(stateOrDataset, bvid, horizonHours = 48)
   const hitPlay = sortedFinal.length
     ? sortedFinal[Math.floor((sortedFinal.length - 1) * 0.72)]
     : 50000;
-  const hitPeers = peers.filter((v) => Number(v.play_count || 0) >= hitPlay);
+  const midPlay = sortedFinal.length
+    ? sortedFinal[Math.floor((sortedFinal.length - 1) * 0.35)]
+    : 15000;
 
-  const curveRatio = (h) => Math.min(0.95, Math.pow(Math.max(0, h) / 72, 0.62));
-  const qAt = (arr, q) => {
-    if (!arr.length) return null;
-    const pos = q * (arr.length - 1);
-    const lo = Math.floor(pos);
-    const hi = Math.min(arr.length - 1, lo + 1);
-    return Math.round(arr[lo] + (arr[hi] - arr[lo]) * (pos - lo));
+  const curveRatio = (h, seed) => {
+    const base = Math.min(0.95, Math.pow(Math.max(0.2, h) / 72, 0.62));
+    const j = 0.85 + ((seed % 31) / 30) * 0.3;
+    return Math.min(0.96, Math.max(0.02, base * j));
   };
 
-  const bandSeries = grid.map((h) => {
-    if (h === 0) {
+  let hitCount = 0;
+  let midCount = 0;
+  let lowCount = 0;
+
+  const peerSeries = peers.map((v, idx) => {
+    const finalPlay = Math.max(1000, Number(v.play_count || 10000));
+    const tier = finalPlay >= hitPlay ? "hit" : finalPlay >= midPlay ? "mid" : "low";
+    if (tier === "hit") hitCount += 1;
+    else if (tier === "mid") midCount += 1;
+    else lowCount += 1;
+    const seed = String(v.bvid || idx)
+      .split("")
+      .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const pts = grid.map((h) => {
+      const jitterH = Number(Math.max(0.3, Math.min(horizon, h + ((seed % 9) - 4) * 0.12)).toFixed(2));
       return {
-        hour: 0,
-        p25: 0,
-        p50: 0,
-        p75: 0,
-        hit_p50: hitPeers.length ? 0 : null,
-        hit_min: hitPeers.length >= 2 ? 0 : null,
-        sample_count: peers.length,
+        hour: jitterH,
+        play: Math.round(finalPlay * curveRatio(jitterH, seed)),
+        online: Math.max(1, Number(v.last_online_count || 10)),
       };
-    }
-    const r = curveRatio(h);
-    const vals = peers.map((v) => Math.round(Number(v.play_count || 8000) * r)).sort((a, b) => a - b);
-    const hVals = hitPeers.map((v) => Math.round(Number(v.play_count || 50000) * r)).sort((a, b) => a - b);
+    });
+    const likeCnt = Number(v.like_count || Math.round(finalPlay * 0.065));
     return {
-      hour: h,
-      p25: qAt(vals, 0.25),
-      p50: qAt(vals, 0.5),
-      p75: qAt(vals, 0.75),
-      hit_p50: qAt(hVals, 0.5),
-      hit_min: hVals.length >= 2 ? hVals[0] : null,
-      sample_count: vals.length,
+      bvid: v.bvid,
+      title: v.title || v.bvid,
+      pubdate: Number(v.pubdate || nowTs - (idx + 3) * 86400),
+      duration: Number(v.duration || 100),
+      age_hours: Number(Math.max(24, (nowTs - Number(v.pubdate || nowTs - 72 * 3600)) / 3600).toFixed(1)),
+      final_play: finalPlay,
+      play_count_7d: finalPlay,
+      like_rate: finalPlay > 0 ? Number(((likeCnt * 100) / finalPlay).toFixed(2)) : 0,
+      tier,
+      points: pts,
     };
   });
 
@@ -1475,15 +1484,15 @@ export function getDemoVideoLaunchCurve(stateOrDataset, bvid, horizonHours = 48)
     .filter((h) => h <= targetAgeH)
     .map((h) => ({
       hour: h,
-      play: h === 0 ? 0 : Math.round(targetFinal * curveRatio(h)),
+      play: Math.round(targetFinal * curveRatio(h, 7)),
       online: Math.max(2, Number(targetVid.last_online_count || 15)),
     }));
-  if (targetAgeH < horizon && targetPoints.length > 0) {
-    const tipH = Number(targetAgeH.toFixed(1));
-    if (Math.abs(targetPoints[targetPoints.length - 1].hour - tipH) >= 0.2) {
+  if (targetAgeH < horizon) {
+    const tipH = Number(targetAgeH.toFixed(2));
+    if (!targetPoints.length || Math.abs(targetPoints[targetPoints.length - 1].hour - tipH) >= 0.15) {
       targetPoints.push({
         hour: tipH,
-        play: Math.round(targetFinal * curveRatio(tipH)),
+        play: Math.round(targetFinal * curveRatio(tipH, 7)),
         online: Number(targetVid.last_online_count || 15),
       });
     }
@@ -1497,13 +1506,23 @@ export function getDemoVideoLaunchCurve(stateOrDataset, bvid, horizonHours = 48)
     peer_days: 90,
     target_pubdate: targetPub,
     target_age_hours: Number(targetAgeH.toFixed(1)),
-    target_has_birth_tracking: targetPoints.length >= 2,
+    target_duration: Number(targetVid.duration || 100),
+    target_final_play: targetFinal,
+    target_like_rate: 8.5,
+    target_has_birth_tracking: targetPoints.length >= 1,
     monitoring_started_ts: nowTs - 14 * 86400,
-    hit_play_threshold: hitPlay,
-    peer_count: peers.length,
-    hit_count: hitPeers.length,
+    thresholds: {
+      hit_play: hitPlay,
+      mid_play: midPlay,
+    },
+    summary: {
+      hit_count: hitCount,
+      mid_count: midCount,
+      low_count: lowCount,
+    },
+    peer_count: peerSeries.length,
     target_title: targetVid.title || targetVid.bvid,
     target_points: targetPoints,
-    band_series: bandSeries,
+    peer_series: peerSeries,
   };
 }

@@ -2234,42 +2234,54 @@ function formatLaunchHourTick(h, horizon) {
 }
 
 /**
- * Renders the time-axis Same-Age Growth Curve (X = hours since publication, Y = cumulative plays),
- * overlaying the current video against same-account P25-P75 typical band, P50 median, and Hit median.
+ * Renders the Time-Axis Launch Scatter Plot (X = hours since publication, Y = cumulative plays),
+ * plotting real sampled scatter dots for all recent-90-day peers colored by final tier,
+ * with interactive peer trajectory highlight on hover, click-to-open peer, and a prominent
+ * pink scatter trail + diamond reticle for the currently opened video.
  *
  * @param {HTMLElement} container
  * @param {object} payload
+ * @param {{ onSelectVideo?: (bvid: string, title: string) => void }} [options]
  */
-export function renderLaunchCurveChart(container, payload) {
+export function renderLaunchCurveChart(container, payload, options = {}) {
   if (!container) return;
   clearLaunchBenchmarkChart(container);
 
-  const bands = Array.isArray(payload?.band_series) ? payload.band_series : [];
+  const peerSeries = Array.isArray(payload?.peer_series) ? payload.peer_series : [];
   const targetPts = Array.isArray(payload?.target_points) ? payload.target_points : [];
   const horizon = Math.max(6, Number(payload?.horizon_hours || 48));
+  const onSelectVideo = typeof options.onSelectVideo === 'function' ? options.onSelectVideo : null;
 
-  if (bands.length < 2 && targetPts.length < 2) {
+  const hasAnyPeerPts = peerSeries.some((p) => Array.isArray(p.points) && p.points.length > 0);
+  if (!hasAnyPeerPts && targetPts.length === 0) {
     container.innerHTML =
-      '<div class="chart-empty mono">该账号暂无可对标的新稿成长轨迹样本（需发布后持续采集）</div>';
+      '<div class="chart-empty mono">该账号暂无可对标的新稿起量采样散点（需发布后持续采集）</div>';
     return;
   }
+
+  const tierColors = {
+    target: 'var(--sig-pink)',
+    hit: 'var(--sig-emerald)',
+    mid: 'var(--sig-amber)',
+    low: 'var(--text-muted)',
+  };
 
   const draw = () => {
     const rect = container.getBoundingClientRect();
     const W = Math.max(320, Math.round(rect.width || 680));
-    const H = W < 480 ? 250 : 284;
-    const pad = { l: 52, r: 26, t: 20, b: 38 };
+    const H = W < 480 ? 256 : 292;
+    const pad = { l: 52, r: 24, t: 20, b: 38 };
     const cw = Math.max(120, W - pad.l - pad.r);
     const ch = Math.max(100, H - pad.t - pad.b);
 
     let maxPlayRaw = 1000;
-    for (const b of bands) {
-      for (const k of ['p75', 'hit_p50', 'p50']) {
-        if (b[k] != null && Number(b[k]) > maxPlayRaw) maxPlayRaw = Number(b[k]);
+    for (const peer of peerSeries) {
+      for (const pt of peer.points || []) {
+        if (Number(pt.play || 0) > maxPlayRaw) maxPlayRaw = Number(pt.play);
       }
     }
-    for (const tp of targetPts) {
-      if (tp.play != null && Number(tp.play) > maxPlayRaw) maxPlayRaw = Number(tp.play);
+    for (const pt of targetPts) {
+      if (Number(pt.play || 0) > maxPlayRaw) maxPlayRaw = Number(pt.play);
     }
 
     const yAxis = buildNiceAxis(maxPlayRaw, 4);
@@ -2301,73 +2313,108 @@ export function renderLaunchCurveChart(container, payload) {
     gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 5}" text-anchor="middle" class="bench-axis-title">${escapeText(xTitle)}</text>`;
     gridMarkup += `<text x="13" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 13 ${f2(pad.t + ch / 2)})" class="bench-axis-title">累计播放量</text>`;
 
-    // Build P25-P75 shaded band + P50 median + Hit median line
-    let bandMarkup = '';
-    const validBand = bands.filter((b) => b.p25 != null && b.p75 != null);
-    if (validBand.length >= 2) {
-      const upper = validBand.map((b, i) => `${i === 0 ? 'M' : 'L'}${f2(mapX(b.hour))},${f2(mapY(b.p75))}`).join(' ');
-      const lower = [...validBand]
-        .reverse()
-        .map((b) => `L${f2(mapX(b.hour))},${f2(mapY(b.p25))}`)
-        .join(' ');
-      bandMarkup += `<path d="${upper} ${lower} Z" fill="var(--sig-amber)" fill-opacity="0.13" />`;
-    }
+    // Flatten all interactive scatter dots (render low -> mid -> hit -> target)
+    const tierOrder = { low: 0, mid: 1, hit: 2 };
+    const orderedPeers = [...peerSeries].sort(
+      (a, b) => (tierOrder[a.tier] ?? 0) - (tierOrder[b.tier] ?? 0)
+    );
 
-    const validP50 = bands.filter((b) => b.p50 != null);
-    if (validP50.length >= 2) {
-      const p50Path = validP50
-        .map((b, i) => `${i === 0 ? 'M' : 'L'}${f2(mapX(b.hour))},${f2(mapY(b.p50))}`)
-        .join(' ');
-      bandMarkup += `<path d="${p50Path}" fill="none" stroke="var(--sig-amber)" stroke-width="1.6" stroke-dasharray="4 3" opacity="0.88" />`;
-      const lastP50 = validP50[validP50.length - 1];
-      bandMarkup += `<text x="${f2(mapX(lastP50.hour) - 4)}" y="${f2(Math.max(pad.t + 12, mapY(lastP50.p50) - 6))}" text-anchor="end" class="bench-curve-lbl is-mid">历史中位 ${escapeText(formatCompactCount(lastP50.p50))}</text>`;
-    }
+    const allDots = [];
+    const peerByBvid = new Map();
+    let peerDotsMarkup = '';
 
-    const validHit = bands.filter((b) => b.hit_p50 != null);
-    if (validHit.length >= 2) {
-      const hitPath = validHit
-        .map((b, i) => `${i === 0 ? 'M' : 'L'}${f2(mapX(b.hour))},${f2(mapY(b.hit_p50))}`)
-        .join(' ');
-      const hitMinValid = bands.filter((b) => b.hit_min != null);
-      if (hitMinValid.length >= 2) {
-        const hitUpper = validHit
-          .map((b, i) => `${i === 0 ? 'M' : 'L'}${f2(mapX(b.hour))},${f2(mapY(b.hit_p50))}`)
-          .join(' ');
-        const hitLower = [...hitMinValid]
-          .reverse()
-          .map((b) => `L${f2(mapX(b.hour))},${f2(mapY(b.hit_min))}`)
-          .join(' ');
-        bandMarkup += `<path d="${hitUpper} ${hitLower} Z" fill="var(--sig-emerald)" fill-opacity="0.08" />`;
+    for (const peer of orderedPeers) {
+      const col = tierColors[peer.tier] || tierColors.low;
+      const r = peer.tier === 'hit' ? 3.8 : peer.tier === 'mid' ? 3.3 : 2.9;
+      const op = peer.tier === 'hit' ? '0.84' : peer.tier === 'mid' ? '0.78' : '0.48';
+      const plottedPts = [];
+      for (const pt of peer.points || []) {
+        if (Number(pt.hour) > horizon + 0.05) continue;
+        const cx = mapX(pt.hour);
+        const cy = mapY(pt.play);
+        const dot = {
+          is_target: false,
+          bvid: peer.bvid,
+          title: peer.title,
+          pubdate: peer.pubdate,
+          duration: peer.duration,
+          age_hours: peer.age_hours,
+          final_play: peer.final_play,
+          play_count_7d: peer.play_count_7d,
+          like_rate: peer.like_rate,
+          tier: peer.tier,
+          hour: Number(pt.hour),
+          play: Number(pt.play || 0),
+          online: pt.online != null ? Number(pt.online) : null,
+          _cx: cx,
+          _cy: cy,
+        };
+        allDots.push(dot);
+        plottedPts.push(dot);
+        peerDotsMarkup += `<circle class="bench-scatter-pt" cx="${f2(cx)}" cy="${f2(cy)}" r="${r}" fill="${col}" fill-opacity="${op}" />`;
       }
-      bandMarkup += `<path d="${hitPath}" fill="none" stroke="var(--sig-emerald)" stroke-width="2" stroke-dasharray="5 3" />`;
-      const lastHit = validHit[validHit.length - 1];
-      bandMarkup += `<text x="${f2(mapX(lastHit.hour) - 4)}" y="${f2(Math.max(pad.t + 12, mapY(lastHit.hit_p50) - 7))}" text-anchor="end" class="bench-curve-lbl is-hit">爆款中位 ${escapeText(formatCompactCount(lastHit.hit_p50))}</text>`;
+      if (plottedPts.length > 0) {
+        peerByBvid.set(peer.bvid, { peer, pts: plottedPts, col });
+      }
     }
 
-    // Target video curve + pulsing tip + callout pill
+    // Target video scatter dots + subtle connecting trail + diamond reticle at latest tip
     let targetMarkup = '';
-    const clampedTarget = targetPts.filter((p) => p.hour <= horizon + 0.05);
-    if (clampedTarget.length >= 2) {
-      const tPath = clampedTarget
-        .map((p, i) => `${i === 0 ? 'M' : 'L'}${f2(mapX(p.hour))},${f2(mapY(p.play))}`)
-        .join(' ');
-      const tip = clampedTarget[clampedTarget.length - 1];
-      const first = clampedTarget[0];
-      const tArea = `${tPath} L${f2(mapX(tip.hour))},${f2(mapY(0))} L${f2(mapX(first.hour))},${f2(mapY(0))} Z`;
-      const tx = mapX(tip.hour);
-      const ty = mapY(tip.play);
-      const r = 5.5;
+    const clampedTarget = targetPts.filter((p) => Number(p.hour) <= horizon + 0.05);
+    if (clampedTarget.length > 0) {
+      const plottedTarget = clampedTarget.map((pt) => {
+        const cx = mapX(pt.hour);
+        const cy = mapY(pt.play);
+        const dot = {
+          is_target: true,
+          bvid: payload.bvid,
+          title: payload.target_title || payload.bvid,
+          pubdate: payload.target_pubdate,
+          duration: payload.target_duration,
+          age_hours: payload.target_age_hours,
+          final_play: payload.target_final_play,
+          play_count_7d: null,
+          like_rate: payload.target_like_rate,
+          tier: 'target',
+          hour: Number(pt.hour),
+          play: Number(pt.play || 0),
+          online: pt.online != null ? Number(pt.online) : null,
+          _cx: cx,
+          _cy: cy,
+        };
+        allDots.push(dot);
+        return dot;
+      });
+
+      if (plottedTarget.length >= 2) {
+        const tPath = plottedTarget
+          .map((p, i) => `${i === 0 ? 'M' : 'L'}${f2(p._cx)},${f2(p._cy)}`)
+          .join(' ');
+        targetMarkup += `<path d="${tPath}" fill="none" stroke="var(--sig-pink)" stroke-width="2" stroke-opacity="0.78" stroke-linecap="round" stroke-linejoin="round" />`;
+      }
+      for (let i = 0; i < plottedTarget.length - 1; i += 1) {
+        const p = plottedTarget[i];
+        targetMarkup += `<circle cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="3.4" fill="var(--sig-pink)" stroke="var(--bg-surface)" stroke-width="1" />`;
+      }
+
+      const tip = plottedTarget[plottedTarget.length - 1];
+      const tx = tip._cx;
+      const ty = tip._cy;
+      const r = 6;
       const pillText = `★ 当前稿件 (${Number(tip.hour.toFixed(1))}h · ${formatCompactCount(tip.play)})`;
       const pillPadX = 6;
-      const pillW = Math.min(230, pillText.length * 7.2 + pillPadX * 2 + 8);
-      const anchor = tx + 14 + pillW <= W - pad.r ? 'start' : 'end';
-      const rx = anchor === 'start' ? tx + 12 : Math.max(pad.l + 4, tx - 12 - pillW);
+      const pillW = Math.min(234, pillText.length * 7.2 + pillPadX * 2 + 8);
+      const anchor = tx + 16 + pillW <= W - pad.r ? 'start' : 'end';
+      const rx = anchor === 'start' ? tx + 14 : Math.max(pad.l + 4, tx - 14 - pillW);
       const ry = Math.max(pad.t + 4, Math.min(H - pad.b - 24, ty - 14));
 
-      targetMarkup = `
-        <path d="${tArea}" fill="var(--sig-pink)" fill-opacity="0.14" />
-        <path d="${tPath}" fill="none" stroke="var(--sig-pink)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
-        <circle class="bench-target-halo" cx="${f2(tx)}" cy="${f2(ty)}" r="13" fill="var(--sig-pink)" fill-opacity="0.22" />
+      targetMarkup += `
+        <g class="bench-target-ref-lines" pointer-events="none">
+          <line x1="${pad.l}" y1="${f2(ty)}" x2="${f2(tx)}" y2="${f2(ty)}" stroke="var(--sig-pink)" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="3 3" />
+          <line x1="${f2(tx)}" y1="${f2(ty)}" x2="${f2(tx)}" y2="${H - pad.b}" stroke="var(--sig-pink)" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="3 3" />
+        </g>
+        <circle class="bench-target-halo" cx="${f2(tx)}" cy="${f2(ty)}" r="14" fill="var(--sig-pink)" fill-opacity="0.22" />
+        <circle cx="${f2(tx)}" cy="${f2(ty)}" r="10" fill="none" stroke="var(--sig-pink)" stroke-width="1.3" stroke-dasharray="3 2" />
         <polygon points="${f2(tx)},${f2(ty - r)} ${f2(tx + r)},${f2(ty)} ${f2(tx)},${f2(ty + r)} ${f2(tx - r)},${f2(ty)}" fill="var(--sig-pink)" stroke="var(--bg-surface)" stroke-width="1.8" />
         <g class="bench-target-pill">
           <rect x="${f2(rx)}" y="${f2(ry)}" width="${f2(pillW)}" height="20" fill="var(--bg-elevated)" stroke="var(--sig-pink)" stroke-width="1.2" />
@@ -2378,15 +2425,15 @@ export function renderLaunchCurveChart(container, payload) {
 
     container.innerHTML = `
       <div class="bench-canvas-wrap">
-        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="同龄起量成长曲线图">
+        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="发布后时间与播放量散点分布图">
           <g class="bench-grid-layer">${gridMarkup}</g>
-          <g class="bench-band-layer">${bandMarkup}</g>
+          <g class="bench-dots-layer">${peerDotsMarkup}</g>
+          <g class="bench-hover-trail-layer"></g>
           <g class="bench-target-layer">${targetMarkup}</g>
           <g class="bench-crosshair-layer" style="display:none">
-            <line class="bench-scan-line" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="3 2" />
-            <circle class="bench-scan-hit" cx="0" cy="0" r="4" fill="var(--sig-emerald)" stroke="var(--bg-surface)" stroke-width="1.5" style="display:none" />
-            <circle class="bench-scan-p50" cx="0" cy="0" r="3.6" fill="var(--sig-amber)" stroke="var(--bg-surface)" stroke-width="1.5" style="display:none" />
-            <circle class="bench-scan-target" cx="0" cy="0" r="4.6" fill="var(--sig-pink)" stroke="var(--bg-surface)" stroke-width="1.6" style="display:none" />
+            <line class="bench-guide-x" x1="${pad.l}" y1="0" x2="${W - pad.r}" y2="0" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="2 2" />
+            <line class="bench-guide-y" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="2 2" />
+            <circle class="bench-focus-ring" cx="0" cy="0" r="8" fill="none" stroke="var(--sig-cyan)" stroke-width="1.6" />
           </g>
         </svg>
         <div class="bench-hud hidden" aria-hidden="true"></div>
@@ -2394,96 +2441,130 @@ export function renderLaunchCurveChart(container, payload) {
     `;
 
     const svg = container.querySelector('svg.bench-svg');
+    const hoverTrail = container.querySelector('.bench-hover-trail-layer');
     const crosshair = container.querySelector('.bench-crosshair-layer');
-    const scanLine = container.querySelector('.bench-scan-line');
-    const scanHit = container.querySelector('.bench-scan-hit');
-    const scanP50 = container.querySelector('.bench-scan-p50');
-    const scanTarget = container.querySelector('.bench-scan-target');
+    const guideX = container.querySelector('.bench-guide-x');
+    const guideY = container.querySelector('.bench-guide-y');
+    const focusRing = container.querySelector('.bench-focus-ring');
     const hud = container.querySelector('.bench-hud');
-    if (!svg || !hud || !crosshair || !scanLine) return;
+    if (!svg || !hud || !crosshair || !hoverTrail) return;
 
-    const onMove = (ev) => {
+    let activeDot = null;
+
+    const findNearest = (clientX, clientY) => {
       const sRect = svg.getBoundingClientRect();
-      const px = ((ev.clientX - sRect.left) / Math.max(1, sRect.width)) * W;
-      if (px < pad.l - 4 || px > W - pad.r + 4) {
-        crosshair.style.display = 'none';
-        hud.classList.add('hidden');
-        return;
+      const px = ((clientX - sRect.left) / Math.max(1, sRect.width)) * W;
+      const py = ((clientY - sRect.top) / Math.max(1, sRect.height)) * H;
+      let best = null;
+      let bestD = 22;
+      for (const d of allDots) {
+        // Give current video dots slight priority on ties
+        const dist = Math.hypot(d._cx - px, d._cy - py) - (d.is_target ? 2.5 : 0);
+        if (dist < bestD) {
+          bestD = dist;
+          best = d;
+        }
       }
-      const rawHour = Math.max(0, Math.min(horizon, ((px - pad.l) / cw) * horizon));
-      const hour = Number(rawHour.toFixed(1));
-      const sx = mapX(hour);
+      return best;
+    };
 
-      const tPlay = interpHourSeries(clampedTarget, 'play', hour);
-      const tOnl = interpHourSeries(clampedTarget, 'online', hour);
-      const hitP50 = interpHourSeries(bands, 'hit_p50', hour);
-      const p50 = interpHourSeries(bands, 'p50', hour);
-      const p25 = interpHourSeries(bands, 'p25', hour);
-      const p75 = interpHourSeries(bands, 'p75', hour);
+    const showDot = (dot) => {
+      activeDot = dot;
+      const col = tierColors[dot.tier] || tierColors.low;
+
+      // Highlight full trajectory of the hovered peer video so the user sees its climb across time
+      if (!dot.is_target && peerByBvid.has(dot.bvid)) {
+        const entry = peerByBvid.get(dot.bvid);
+        const pathD = entry.pts
+          .map((p, i) => `${i === 0 ? 'M' : 'L'}${f2(p._cx)},${f2(p._cy)}`)
+          .join(' ');
+        const ptsSvg = entry.pts
+          .map(
+            (p) =>
+              `<circle cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="4.2" fill="${entry.col}" stroke="var(--bg-surface)" stroke-width="1.2" />`
+          )
+          .join('');
+        hoverTrail.innerHTML = `
+          ${entry.pts.length >= 2 ? `<path d="${pathD}" fill="none" stroke="${entry.col}" stroke-width="1.8" stroke-opacity="0.85" />` : ''}
+          ${ptsSvg}
+        `;
+      } else {
+        hoverTrail.innerHTML = '';
+      }
 
       crosshair.style.display = '';
-      scanLine.setAttribute('x1', f2(sx));
-      scanLine.setAttribute('x2', f2(sx));
+      guideX.setAttribute('y1', f2(dot._cy));
+      guideX.setAttribute('y2', f2(dot._cy));
+      guideY.setAttribute('x1', f2(dot._cx));
+      guideY.setAttribute('x2', f2(dot._cx));
+      focusRing.setAttribute('cx', f2(dot._cx));
+      focusRing.setAttribute('cy', f2(dot._cy));
+      focusRing.setAttribute('stroke', col);
 
-      const setDot = (elDot, val) => {
-        if (!elDot) return;
-        if (val == null) {
-          elDot.style.display = 'none';
-        } else {
-          elDot.style.display = '';
-          elDot.setAttribute('cx', f2(sx));
-          elDot.setAttribute('cy', f2(mapY(val)));
-        }
+      const tierLabelMap = {
+        target: '★ 当前稿件',
+        hit: '爆款档',
+        mid: '中热档',
+        low: '平淡档',
       };
-      setDot(scanHit, hitP50);
-      setDot(scanP50, p50);
-      setDot(scanTarget, tPlay);
-
-      let rowsHtml = '';
-      if (tPlay != null) {
-        let diffTag = '';
-        if (p50 != null && p50 > 0) {
-          const pct = Math.round(((tPlay - p50) / p50) * 100);
-          diffTag = ` (${pct >= 0 ? '+' : ''}${pct}%)`;
-        }
-        rowsHtml += `<span style="color:var(--sig-pink);font-weight:600">★ 当前稿件</span><strong style="color:var(--sig-pink)">${Math.round(tPlay).toLocaleString('zh-CN')}${escapeText(diffTag)}</strong>`;
-        if (tOnl != null) {
-          rowsHtml += `<span>此时在看</span><strong>${Math.round(tOnl).toLocaleString('zh-CN')} 人</strong>`;
-        }
-      }
-      if (hitP50 != null) {
-        rowsHtml += `<span style="color:var(--sig-emerald)">爆款中位</span><strong>${Math.round(hitP50).toLocaleString('zh-CN')}</strong>`;
-      }
-      if (p50 != null) {
-        rowsHtml += `<span style="color:var(--sig-amber)">历史中位 (P50)</span><strong>${Math.round(p50).toLocaleString('zh-CN')}</strong>`;
-      }
-      if (p25 != null && p75 != null) {
-        rowsHtml += `<span>典型区间 (P25–P75)</span><strong>${escapeText(formatCompactCount(p25))}–${escapeText(formatCompactCount(p75))}</strong>`;
-      }
+      const finalLabel = dot.play_count_7d != null && dot.age_hours >= 168 ? '7日播放' : '累计总播';
+      const hourStr = formatLaunchHourTick(dot.hour, horizon);
 
       hud.innerHTML = `
         <div class="bench-hud-head">
-          <span class="bench-hud-badge is-mid mono">发布后 ${escapeText(formatLaunchHourTick(hour, horizon))}</span>
-          <span class="bench-hud-meta mono">近3个月同账号对比</span>
+          <span class="bench-hud-badge is-${escapeText(dot.tier)} mono">${escapeText(tierLabelMap[dot.tier] || '')}</span>
+          <span class="bench-hud-meta mono">${escapeText(formatPubdateShort(dot.pubdate))} · ${escapeText(formatDurationShort(dot.duration))}</span>
         </div>
-        <div class="bench-hud-grid mono">${rowsHtml}</div>
+        <div class="bench-hud-title">${escapeText(dot.title)}</div>
+        <div class="bench-hud-grid mono">
+          <span>发布后时刻</span><strong>${escapeText(hourStr)}</strong>
+          <span>当时播放量</span><strong>${Number(dot.play || 0).toLocaleString('zh-CN')}</strong>
+          ${dot.online != null ? `<span>当时在看</span><strong>${Number(dot.online).toLocaleString('zh-CN')} 人</strong>` : ''}
+          <span>${escapeText(finalLabel)}</span><strong>${Number(dot.final_play || 0).toLocaleString('zh-CN')}</strong>
+          <span>点赞率</span><strong>${Number(dot.like_rate || 0).toFixed(1)}%</strong>
+        </div>
+        ${!dot.is_target && onSelectVideo ? '<div class="bench-hud-hint mono">点击切换到该视频趋势 ↗</div>' : ''}
       `;
       hud.classList.remove('hidden');
 
+      const sRect = svg.getBoundingClientRect();
       const scaleX = sRect.width / W;
-      const cursorX = sx * scaleX;
+      const scaleY = sRect.height / H;
+      const dotX = dot._cx * scaleX;
+      const dotY = dot._cy * scaleY;
       const hudW = hud.offsetWidth || 244;
+      const hudH = hud.offsetHeight || 148;
       const left =
-        cursorX + 14 + hudW <= sRect.width - 6
-          ? cursorX + 14
-          : Math.max(6, cursorX - hudW - 14);
-      hud.style.transform = `translate3d(${Math.round(left)}px, 12px, 0)`;
+        dotX + 14 + hudW <= sRect.width - 6
+          ? dotX + 14
+          : Math.max(6, dotX - hudW - 14);
+      const top = Math.max(6, Math.min(sRect.height - hudH - 6, dotY - hudH * 0.45));
+      hud.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+      svg.style.cursor = !dot.is_target && onSelectVideo ? 'pointer' : 'crosshair';
     };
 
-    svg.addEventListener('pointermove', onMove);
-    svg.addEventListener('pointerleave', () => {
+    const hideDot = () => {
+      activeDot = null;
+      hoverTrail.innerHTML = '';
       crosshair.style.display = 'none';
       hud.classList.add('hidden');
+      svg.style.cursor = 'default';
+    };
+
+    svg.addEventListener('pointermove', (ev) => {
+      const nearest = findNearest(ev.clientX, ev.clientY);
+      if (nearest) {
+        showDot(nearest);
+      } else {
+        hideDot();
+      }
+    });
+    svg.addEventListener('pointerleave', hideDot);
+    svg.addEventListener('click', (ev) => {
+      const clicked = findNearest(ev.clientX, ev.clientY) || activeDot;
+      if (clicked && !clicked.is_target && onSelectVideo) {
+        onSelectVideo(clicked.bvid, clicked.title);
+      }
     });
   };
 
