@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261130a";
+} from "./charts.js?v=20261204a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261130a";
+} from "./motion.js?v=20261204a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -28,7 +28,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261130a";
+} from "./cache-store.js?v=20261204a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -36,7 +36,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261130a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261204a").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -4313,6 +4313,238 @@ function renderModalBenchmarkHeader(payload) {
   }
 }
 
+function syncModalBenchmarkRailHover(bvid) {
+  const railEl = document.getElementById("modalBenchmarkRail");
+  if (!railEl) return;
+  const targetBvid = String(bvid || "");
+  for (const row of railEl.querySelectorAll(".bench-peer-row")) {
+    row.classList.toggle("is-hovered", Boolean(targetBvid) && row.dataset.bvid === targetBvid);
+  }
+}
+
+function renderModalBenchmarkRail(payload) {
+  const railEl = document.getElementById("modalBenchmarkRail");
+  if (!railEl) return;
+  const peers = Array.isArray(payload?.peers) ? payload.peers : [];
+  const target = payload?.target || null;
+  if (!payload || (!target && peers.length === 0)) {
+    railEl.innerHTML = "";
+    return;
+  }
+
+  const h = Number(payload.hours || 24);
+  const hoursLabel = `${h}h`;
+  const t = payload.thresholds || {};
+  const s = payload.summary || {};
+  const hitMinPlay = t.hit_zone_min_play != null ? Number(t.hit_zone_min_play) : null;
+  const hitMinOnl = t.hit_zone_min_online != null ? Number(t.hit_zone_min_online) : null;
+  const playPct = s.play_percentile != null ? Math.round(Number(s.play_percentile)) : null;
+  const onlPct = s.online_percentile != null ? Math.round(Number(s.online_percentile)) : null;
+
+  let verdictText = "历史样本对标";
+  let verdictTone = "is-low";
+  if (!target) {
+    verdictText = "仅展示历史分布";
+    verdictTone = "is-low";
+  } else if (!target.reached_checkpoint) {
+    verdictText = `观测中 · 已发 ${target.age_hours}h`;
+    verdictTone = "is-cyan";
+  } else if (hitMinPlay != null && hitMinOnl != null) {
+    const hitPlayOk = Number(target.checkpoint_play || 0) >= hitMinPlay;
+    const hitOnlOk = Number(target.checkpoint_max_online || 0) >= hitMinOnl;
+    if (hitPlayOk && hitOnlOk) {
+      verdictText = "已入爆款门槛区";
+      verdictTone = "is-hit";
+    } else if (hitPlayOk || hitOnlOk) {
+      verdictText = "单项触达爆款线";
+      verdictTone = "is-mid";
+    } else if (playPct != null && playPct >= 50) {
+      verdictText = "中游起量区间";
+      verdictTone = "is-mid";
+    } else {
+      verdictText = "低于历史中位";
+      verdictTone = "is-low";
+    }
+  } else if (playPct != null && playPct >= 75) {
+    verdictText = "起量位居前列";
+    verdictTone = "is-hit";
+  }
+
+  let statusBodyHtml = "";
+  if (target) {
+    const cpLabel = target.reached_checkpoint ? hoursLabel : `${target.checkpoint_actual_hours}h`;
+    const playBarPct = playPct != null ? Math.max(4, Math.min(100, playPct)) : 0;
+    const onlBarPct = onlPct != null ? Math.max(4, Math.min(100, onlPct)) : 0;
+    statusBodyHtml = `
+      <div class="bench-meter-list">
+        <div class="bench-meter-row">
+          <div class="bench-meter-head mono">
+            <span class="bench-meter-label">${escapeHtml(cpLabel)} 播放</span>
+            <span class="bench-meter-vals">
+              <strong>${escapeHtml(formatBenchPlayLabel(target.checkpoint_play || 0))}</strong>
+              ${playPct != null && peers.length > 0 ? `<em class="bench-meter-pct ${verdictTone}">超 ${playPct}%</em>` : ""}
+            </span>
+          </div>
+          ${
+            playPct != null && peers.length > 0
+              ? `<div class="bench-meter-track" aria-hidden="true"><span class="bench-meter-fill is-play" style="width:${playBarPct}%"></span></div>`
+              : ""
+          }
+        </div>
+        <div class="bench-meter-row">
+          <div class="bench-meter-head mono">
+            <span class="bench-meter-label">${escapeHtml(cpLabel)} 最高在线</span>
+            <span class="bench-meter-vals">
+              <strong>${Number(target.checkpoint_max_online || 0).toLocaleString("zh-CN")}</strong>
+              ${onlPct != null && peers.length > 0 ? `<em class="bench-meter-pct ${verdictTone}">超 ${onlPct}%</em>` : ""}
+            </span>
+          </div>
+          ${
+            onlPct != null && peers.length > 0
+              ? `<div class="bench-meter-track" aria-hidden="true"><span class="bench-meter-fill is-online" style="width:${onlBarPct}%"></span></div>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  } else {
+    statusBodyHtml = `<p class="bench-rail-empty-note">当前稿件早于本号监控起点，右侧为近期历史稿件在 ${escapeHtml(hoursLabel)} 节点的起量标杆。</p>`;
+  }
+
+  const thresholdHtml =
+    hitMinPlay != null && hitMinOnl != null
+      ? `<div class="bench-rail-threshold mono"><span>爆款门槛</span><strong>≥${escapeHtml(formatBenchPlayLabel(hitMinPlay))} 播 · ≥${hitMinOnl} 在线</strong></div>`
+      : "";
+
+  // Select up to 4 most informative peers: nearest to target + top final-play hits/peers
+  const featured = [];
+  const used = new Set();
+  if (target && peers.length > 0) {
+    const maxPlay = Math.max(
+      1,
+      Number(target.checkpoint_play || 0),
+      ...peers.map((p) => Number(p.checkpoint_play || 0))
+    );
+    const maxOnl = Math.max(
+      1,
+      Number(target.checkpoint_max_online || 0),
+      ...peers.map((p) => Number(p.checkpoint_max_online || 0))
+    );
+    let nearest = null;
+    let bestD = Infinity;
+    for (const p of peers) {
+      const dx = (Number(p.checkpoint_play || 0) - Number(target.checkpoint_play || 0)) / maxPlay;
+      const dy =
+        (Number(p.checkpoint_max_online || 0) - Number(target.checkpoint_max_online || 0)) / maxOnl;
+      const d = Math.hypot(dx, dy);
+      if (d < bestD) {
+        bestD = d;
+        nearest = p;
+      }
+    }
+    if (nearest) {
+      used.add(nearest.bvid);
+      featured.push({ peer: nearest, tag: "最相似", tagTone: "is-similar" });
+    }
+  }
+
+  const byFinalDesc = [...peers].sort((a, b) => Number(b.final_play || 0) - Number(a.final_play || 0));
+  let hitRank = 0;
+  for (const p of byFinalDesc) {
+    if (featured.length >= 4) break;
+    if (used.has(p.bvid)) continue;
+    used.add(p.bvid);
+    if (p.tier === "hit") {
+      hitRank += 1;
+      featured.push({ peer: p, tag: `爆款 #${hitRank}`, tagTone: "is-hit" });
+    } else if (p.tier === "mid") {
+      featured.push({ peer: p, tag: "中热", tagTone: "is-mid" });
+    } else {
+      featured.push({ peer: p, tag: "参考", tagTone: "is-low" });
+    }
+  }
+
+  const peerRowsHtml = featured
+    .map(({ peer, tag, tagTone }) => {
+      const cpPlay = formatBenchPlayLabel(peer.checkpoint_play || 0);
+      const cpOnl = Number(peer.checkpoint_max_online || 0).toLocaleString("zh-CN");
+      const finalPlay = formatBenchPlayLabel(peer.final_play || 0);
+      return `
+        <button type="button" class="bench-peer-row" data-bvid="${escapeHtml(peer.bvid || "")}" data-title="${escapeHtml(peer.title || "")}">
+          <div class="bench-peer-top">
+            <span class="bench-dot-swatch is-${escapeHtml(peer.tier || "low")}"></span>
+            <span class="bench-peer-tag ${tagTone} mono">${escapeHtml(tag)}</span>
+            <span class="bench-peer-title">${escapeHtml(peer.title || peer.bvid || "")}</span>
+          </div>
+          <div class="bench-peer-metrics mono">
+            <span>${escapeHtml(hoursLabel)} ${escapeHtml(cpPlay)} · ${escapeHtml(cpOnl)}在线</span>
+            <strong class="bench-peer-final">终播 ${escapeHtml(finalPlay)}</strong>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  railEl.innerHTML = `
+    <div class="bench-rail-section bench-rail-summary">
+      <div class="bench-rail-head">
+        <span class="bench-rail-kicker mono">当前站位</span>
+        <span class="bench-verdict-badge ${verdictTone} mono">${escapeHtml(verdictText)}</span>
+      </div>
+      ${statusBodyHtml}
+      ${thresholdHtml}
+    </div>
+    ${
+      featured.length > 0
+        ? `
+      <div class="bench-rail-section bench-rail-peers">
+        <div class="bench-rail-head">
+          <span class="bench-rail-kicker mono">关键对标稿件</span>
+          <span class="bench-rail-hint mono">悬停联动 · 点击切入</span>
+        </div>
+        <div class="bench-peer-list">${peerRowsHtml}</div>
+      </div>
+    `
+        : ""
+    }
+  `;
+
+  if (!railEl.dataset.bound) {
+    railEl.dataset.bound = "1";
+    const getChartEl = () => document.getElementById("modalBenchmarkChart");
+    railEl.addEventListener("pointerover", (ev) => {
+      const row = ev.target.closest(".bench-peer-row");
+      if (!row) return;
+      syncModalBenchmarkRailHover(row.dataset.bvid);
+      getChartEl()?._benchHighlightBvid?.(row.dataset.bvid);
+    });
+    railEl.addEventListener("pointerleave", () => {
+      syncModalBenchmarkRailHover(null);
+      getChartEl()?._benchClearHighlight?.();
+    });
+    railEl.addEventListener("focusin", (ev) => {
+      const row = ev.target.closest(".bench-peer-row");
+      if (!row) return;
+      syncModalBenchmarkRailHover(row.dataset.bvid);
+      getChartEl()?._benchHighlightBvid?.(row.dataset.bvid);
+    });
+    railEl.addEventListener("focusout", (ev) => {
+      if (railEl.contains(ev.relatedTarget)) return;
+      syncModalBenchmarkRailHover(null);
+      getChartEl()?._benchClearHighlight?.();
+    });
+    railEl.addEventListener("click", (ev) => {
+      const row = ev.target.closest(".bench-peer-row");
+      if (!row) return;
+      const peerBvid = row.dataset.bvid;
+      const peerTitle = row.dataset.title || peerBvid;
+      if (peerBvid && peerBvid !== state.modalBvid) {
+        openVideoModal(peerBvid, peerTitle);
+      }
+    });
+  }
+}
+
 function paintModalBenchmarkPayload(payload) {
   const chartEl = document.getElementById("modalBenchmarkChart");
   if (!chartEl) return;
@@ -4320,11 +4552,15 @@ function paintModalBenchmarkPayload(payload) {
   syncModalBenchmarkControls(payload);
   renderModalBenchmarkHeader(payload);
   renderModalBenchmarkLegend(payload);
+  renderModalBenchmarkRail(payload);
   renderLaunchBenchmarkChart(chartEl, payload, {
     onSelectVideo: (peerBvid, peerTitle) => {
       if (peerBvid && peerBvid !== state.modalBvid) {
         openVideoModal(peerBvid, peerTitle);
       }
+    },
+    onHoverBvid: (bvid) => {
+      syncModalBenchmarkRailHover(bvid);
     },
   });
 }
@@ -4541,6 +4777,7 @@ async function loadVideoLaunchBenchmark(bvid, hours = null, { silent = false } =
       return;
     }
     clearLaunchBenchmarkChart(chartEl);
+    renderModalBenchmarkRail(null);
     chartEl.innerHTML = `<div class="chart-empty mono">起量对标加载失败: ${escapeHtml(err.message)}</div>`;
   } finally {
     if (state.modalBenchAbortController === controller) {
@@ -4715,6 +4952,7 @@ async function openVideoModal(bvid, fallbackTitle = "") {
   state.modalCurveHorizon = openedAgeH > 0 && openedAgeH < 18 ? 24 : 48;
   renderModalBenchmarkHeader(null);
   renderModalBenchmarkLegend(null);
+  renderModalBenchmarkRail(null);
   syncModalBenchmarkControls(null);
 
   if (titleEl) titleEl.textContent = resolvedTitle;
@@ -4932,6 +5170,7 @@ function closeVideoModal() {
   }
   clearChartsInGroup("video-modal");
   clearLaunchBenchmarkChart(document.getElementById("modalBenchmarkChart"));
+  renderModalBenchmarkRail(null);
   state.modalBvid = null;
   state.modalPoints = null;
   state.modalBenchPayload = null;

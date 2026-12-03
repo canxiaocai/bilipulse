@@ -4,7 +4,7 @@
  * ResizeObserver crisp re-layout, linked crosshair sync, and sharp 0px / 45deg geometry.
  */
 
-import { prefersReducedMotion } from './motion.js?v=20261130a';
+import { prefersReducedMotion } from './motion.js?v=20261204a';
 
 /** @type {WeakMap<HTMLElement, object>} */
 const containerRegistry = new WeakMap();
@@ -1748,6 +1748,104 @@ function buildNiceAxis(maxRaw, targetTicks = 5) {
 }
 
 /**
+ * Estimates SVG text width accounting for wider CJK glyphs vs Latin/digits.
+ * @param {string} text
+ * @param {number} [fontSize]
+ * @returns {number}
+ */
+function estimateSvgTextWidth(text, fontSize = 10.5) {
+  let width = 0;
+  for (const ch of String(text || '')) {
+    const code = ch.charCodeAt(0);
+    if (code > 0x2e7f) {
+      width += fontSize * 1.02;
+    } else if (ch === ' ' || ch === '.' || ch === ',' || ch === ':' || ch === '·' || ch === '/') {
+      width += fontSize * 0.44;
+    } else {
+      width += fontSize * 0.62;
+    }
+  }
+  return width;
+}
+
+/**
+ * Computes a tight-fit axis domain and clean human ticks starting at 0,
+ * avoiding excessive empty dead space at the top/right edges of scatter plots.
+ *
+ * @param {number} maxRaw
+ * @param {{
+ *   targetTicks?: number,
+ *   headroomRatio?: number,
+ *   minHeadroomRatio?: number,
+ *   maxOvershootRatio?: number,
+ *   integerOnly?: boolean
+ * }} [opts]
+ * @returns {{ max: number, step: number, ticks: number[] }}
+ */
+function buildTightAxis(
+  maxRaw,
+  {
+    targetTicks = 5,
+    headroomRatio = 0.08,
+    minHeadroomRatio = 0.05,
+    maxOvershootRatio = 1.15,
+    integerOnly = false,
+  } = {}
+) {
+  const safeMax = Math.max(1, Number(maxRaw) || 1);
+  const effectiveHeadroom = Math.max(minHeadroomRatio, headroomRatio);
+  const paddedMax = safeMax * (1 + effectiveHeadroom);
+  const desiredIntervals = Math.max(3, targetTicks);
+
+  const idealStep = paddedMax / desiredIntervals;
+  const baseExp = Math.floor(Math.log10(Math.max(1e-6, idealStep)));
+  const mults = [1, 2, 2.5, 5];
+
+  let best = null;
+  for (let exp = baseExp - 1; exp <= baseExp + 1; exp += 1) {
+    const pow = Math.pow(10, exp);
+    for (const m of mults) {
+      const step = m * pow;
+      if (integerOnly && step < 1) continue;
+      if (integerOnly && Math.abs(step - Math.round(step)) > 1e-6) continue;
+
+      const ceilMax = Math.ceil(paddedMax / step) * step;
+      const canSnap = ceilMax <= safeMax * maxOvershootRatio;
+      const domainMax = canSnap ? ceilMax : paddedMax;
+      const tickCount = Math.floor((domainMax + step * 1e-6) / step);
+      if (tickCount < 2 || tickCount > Math.max(9, desiredIntervals + 3)) continue;
+
+      const countPenalty = Math.abs(tickCount - desiredIntervals) * 1.15;
+      const wasteRatio = (domainMax - safeMax) / safeMax;
+      const wastePenalty = Math.max(0, wasteRatio - effectiveHeadroom) * 4.5;
+      const unsnappedPenalty = canSnap ? 0 : 0.45;
+      const lastTick = tickCount * step;
+      const tailFrac = (domainMax - lastTick) / domainMax;
+      const awkwardTailPenalty = !canSnap && tailFrac > 0 && tailFrac < 0.055 ? 0.65 : 0;
+
+      const score = countPenalty + wastePenalty + unsnappedPenalty + awkwardTailPenalty;
+      if (!best || score < best.score) {
+        best = { score, step, max: domainMax, tickCount };
+      }
+    }
+  }
+
+  if (!best) {
+    const fallback = buildNiceAxis(safeMax, targetTicks);
+    const fallbackStep =
+      fallback.ticks.length >= 2 ? fallback.ticks[1] - fallback.ticks[0] : fallback.max;
+    return { max: fallback.max, step: fallbackStep, ticks: fallback.ticks };
+  }
+
+  const ticks = [];
+  for (let i = 0; i <= best.tickCount; i += 1) {
+    const v = i * best.step;
+    ticks.push(integerOnly ? Math.round(v) : Number(v.toFixed(6)));
+  }
+  return { max: best.max, step: best.step, ticks };
+}
+
+/**
  * Truncates long titles cleanly for SVG callout annotations.
  * @param {string} title
  * @param {number} maxChars
@@ -1798,6 +1896,8 @@ export function clearLaunchBenchmarkChart(container) {
     existing.ro.disconnect();
   }
   benchmarkRegistry.delete(container);
+  delete container._benchHighlightBvid;
+  delete container._benchClearHighlight;
 }
 
 /**
@@ -1840,8 +1940,8 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
   const draw = () => {
     const rect = container.getBoundingClientRect();
     const W = Math.max(320, Math.round(rect.width || 680));
-    const H = W < 480 ? 250 : 284;
-    const pad = { l: 48, r: 22, t: 20, b: 38 };
+    const H = W < 460 ? 252 : W < 680 ? 296 : 336;
+    const pad = { l: 52, r: 16, t: 12, b: 40 };
     const cw = Math.max(120, W - pad.l - pad.r);
     const ch = Math.max(100, H - pad.t - pad.b);
 
@@ -1854,8 +1954,20 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       }
     }
 
-    const xAxis = buildNiceAxis(maxPlayRaw, W < 500 ? 4 : 6);
-    const yAxis = buildNiceAxis(maxOnlRaw, 4);
+    const xAxis = buildTightAxis(maxPlayRaw, {
+      targetTicks: W < 440 ? 4 : W < 620 ? 5 : 6,
+      headroomRatio: 0.055,
+      minHeadroomRatio: Math.max(0.045, 16 / cw),
+      maxOvershootRatio: 1.12,
+      integerOnly: true,
+    });
+    const yAxis = buildTightAxis(maxOnlRaw, {
+      targetTicks: H < 270 ? 4 : 5,
+      headroomRatio: 0.09,
+      minHeadroomRatio: Math.max(0.075, 22 / ch),
+      maxOvershootRatio: 1.17,
+      integerOnly: true,
+    });
     const mapX = (v) => pad.l + (Math.max(0, Number(v || 0)) / xAxis.max) * cw;
     const mapY = (v) => pad.t + ch - (Math.max(0, Number(v || 0)) / yAxis.max) * ch;
 
@@ -1865,26 +1977,70 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       _cx: mapX(p.checkpoint_play),
       _cy: mapY(p.checkpoint_max_online),
     }));
+    const targetPlotted = plotted.find((p) => p.is_target) || null;
+    const targetX = targetPlotted ? targetPlotted._cx : null;
+    const targetY = targetPlotted ? targetPlotted._cy : null;
 
-    // Build SVG layers
-    let gridMarkup = '';
+    // Build SVG layers (crisp axes + tight gridlines + subtle outer bounds)
+    let gridMarkup = `
+      <rect x="${pad.l}" y="${pad.t}" width="${f2(cw)}" height="${f2(ch)}"
+            fill="none" stroke="var(--line-subtle)" stroke-width="1" />
+      <line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}"
+            stroke="var(--line-grid)" stroke-width="1" />
+      <line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${H - pad.b}"
+            stroke="var(--line-grid)" stroke-width="1" />
+    `;
     for (const xv of xAxis.ticks) {
       const xx = mapX(xv);
-      gridMarkup += `<line x1="${f2(xx)}" y1="${pad.t}" x2="${f2(xx)}" y2="${H - pad.b}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
-      gridMarkup += `<text x="${f2(xx)}" y="${H - pad.b + 15}" text-anchor="middle" class="bench-axis-text">${xv === 0 ? '0' : escapeText(formatCompactCount(xv))}</text>`;
+      if (xv > 0) {
+        gridMarkup += `<line x1="${f2(xx)}" y1="${pad.t}" x2="${f2(xx)}" y2="${H - pad.b}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
+      }
+      const skipTickLabel = targetX != null && xv > 0 && Math.abs(xx - targetX) < 38;
+      if (!skipTickLabel) {
+        gridMarkup += `<text x="${f2(xx)}" y="${H - pad.b + 15}" text-anchor="middle" class="bench-axis-text">${xv === 0 ? '0' : escapeText(formatCompactCount(xv))}</text>`;
+      }
     }
     for (const yv of yAxis.ticks) {
       const yy = mapY(yv);
-      gridMarkup += `<line x1="${pad.l}" y1="${f2(yy)}" x2="${W - pad.r}" y2="${f2(yy)}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
-      gridMarkup += `<text x="${pad.l - 7}" y="${f2(yy + 3.5)}" text-anchor="end" class="bench-axis-text">${yv}</text>`;
+      if (yv > 0) {
+        gridMarkup += `<line x1="${pad.l}" y1="${f2(yy)}" x2="${W - pad.r}" y2="${f2(yy)}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
+      }
+      const skipTickLabel = targetY != null && yv > 0 && Math.abs(yy - targetY) < 17;
+      if (!skipTickLabel) {
+        gridMarkup += `<text x="${pad.l - 7}" y="${f2(yy + 3.5)}" text-anchor="end" class="bench-axis-text">${yv}</text>`;
+      }
+    }
+
+    // Target coordinate pins right on the axes (Bloomberg/TradingView style precision ticks)
+    if (targetPlotted) {
+      const txLbl = formatCompactCount(targetPlotted.checkpoint_play);
+      const txW = Math.max(30, estimateSvgTextWidth(txLbl, 10) + 10);
+      const txRectX = Math.max(pad.l, Math.min(W - pad.r - txW, targetPlotted._cx - txW / 2));
+      gridMarkup += `
+        <g class="bench-axis-target-tick" pointer-events="none">
+          <rect x="${f2(txRectX)}" y="${f2(H - pad.b + 3)}" width="${f2(txW)}" height="15" fill="var(--sig-pink-dim)" stroke="var(--sig-pink)" stroke-width="0.9" />
+          <text x="${f2(txRectX + txW / 2)}" y="${f2(H - pad.b + 14)}" text-anchor="middle" class="bench-axis-target-text">${escapeText(txLbl)}</text>
+        </g>
+      `;
+
+      const tyLbl = String(Math.round(Number(targetPlotted.checkpoint_max_online || 0)));
+      const tyW = Math.max(24, estimateSvgTextWidth(tyLbl, 10) + 8);
+      const tyRectY = Math.max(pad.t, Math.min(H - pad.b - 15, targetPlotted._cy - 7.5));
+      gridMarkup += `
+        <g class="bench-axis-target-tick" pointer-events="none">
+          <rect x="${f2(pad.l - tyW - 4)}" y="${f2(tyRectY)}" width="${f2(tyW)}" height="15" fill="var(--sig-pink-dim)" stroke="var(--sig-pink)" stroke-width="0.9" />
+          <text x="${f2(pad.l - tyW / 2 - 4)}" y="${f2(tyRectY + 11)}" text-anchor="middle" class="bench-axis-target-text">${escapeText(tyLbl)}</text>
+        </g>
+      `;
     }
 
     // Axis titles
     gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 5}" text-anchor="middle" class="bench-axis-title">发布后 ${escapeText(hoursLabel)} 播放量</text>`;
-    gridMarkup += `<text x="13" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 13 ${f2(pad.t + ch / 2)})" class="bench-axis-title">${escapeText(hoursLabel)} 内最高在线</text>`;
+    gridMarkup += `<text x="12" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 12 ${f2(pad.t + ch / 2)})" class="bench-axis-title">${escapeText(hoursLabel)} 内最高在线</text>`;
 
-    // Hit threshold zone box
+    // Hit threshold zone box with collision-aware badge placement
     let zoneMarkup = '';
+    let zoneLabelBox = null;
     if (
       hitZoneMinPlay != null &&
       hitZoneMinOnline != null &&
@@ -1896,20 +2052,55 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       const zw = Math.max(12, W - pad.r - zx);
       const zh = Math.max(12, mapY(hitZoneMinOnline) - pad.t);
       const zoneText =
-        zw > 170
-          ? `历史爆款 ${hoursLabel} 门槛区（≥${formatCompactCount(hitZoneMinPlay)} 播 & ≥${hitZoneMinOnline} 在线）`
-          : `爆款门槛 ≥${formatCompactCount(hitZoneMinPlay)} / ${hitZoneMinOnline}在线`;
+        zw > 275
+          ? `历史爆款 ${hoursLabel} 门槛区（≥${formatCompactCount(hitZoneMinPlay)} 播 · ≥${hitZoneMinOnline} 在线）`
+          : zw > 135
+            ? `爆款门槛 ≥${formatCompactCount(hitZoneMinPlay)} / ${hitZoneMinOnline}在线`
+            : `爆款门槛`;
+      const zLblW = Math.min(zw - 12, estimateSvgTextWidth(zoneText, 10) + 12);
+      const zLblH = 17;
+
+      const leftCandidate = {
+        x1: zx + 6,
+        y1: zy + 5,
+        x2: zx + 6 + zLblW,
+        y2: zy + 5 + zLblH,
+      };
+      const rightCandidate = {
+        x1: W - pad.r - 6 - zLblW,
+        y1: zy + 5,
+        x2: W - pad.r - 6,
+        y2: zy + 5 + zLblH,
+      };
+      const countDotHits = (box) =>
+        plotted.reduce(
+          (acc, p) =>
+            acc +
+            (p._cx + 10 > box.x1 && p._cx - 10 < box.x2 && p._cy + 10 > box.y1 && p._cy - 10 < box.y2
+              ? 1
+              : 0),
+          0
+        );
+      const pickedZoneBox =
+        zw > zLblW + 24 && countDotHits(leftCandidate) > countDotHits(rightCandidate)
+          ? rightCandidate
+          : leftCandidate;
+      zoneLabelBox = pickedZoneBox;
+
       zoneMarkup = `
         <rect x="${f2(zx)}" y="${f2(zy)}" width="${f2(zw)}" height="${f2(zh)}"
-              fill="var(--sig-emerald)" fill-opacity="0.06"
-              stroke="var(--sig-emerald)" stroke-opacity="0.34" stroke-width="1" stroke-dasharray="4 3" />
-        <text x="${f2(zx + 8)}" y="${f2(zy + 15)}" text-anchor="start" class="bench-zone-text">${escapeText(zoneText)}</text>
+              fill="var(--sig-emerald)" fill-opacity="0.065"
+              stroke="var(--sig-emerald)" stroke-opacity="0.38" stroke-width="1" stroke-dasharray="4 3" />
+        <g class="bench-zone-badge" pointer-events="none">
+          <rect x="${f2(pickedZoneBox.x1)}" y="${f2(pickedZoneBox.y1)}" width="${f2(pickedZoneBox.x2 - pickedZoneBox.x1)}" height="${zLblH}"
+                fill="var(--bg-surface)" fill-opacity="0.86" stroke="var(--sig-emerald)" stroke-opacity="0.28" stroke-width="0.8" />
+          <text x="${f2(pickedZoneBox.x1 + 6)}" y="${f2(pickedZoneBox.y1 + 12)}" text-anchor="start" class="bench-zone-text">${escapeText(zoneText)}</text>
+        </g>
       `;
     }
 
-    // Choose up to 4 representative callouts (target + top hit + closest peer + 2nd hit) with simple collision avoidance
+    // Choose up to 4 representative callouts (target + top 2 hits + closest peer)
     const calloutItems = [];
-    const targetPlotted = plotted.find((p) => p.is_target);
     if (targetPlotted) {
       const targetTag = targetPlotted.reached_checkpoint
         ? `★ 当前稿件 · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`
@@ -1934,7 +2125,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       }
     }
 
-    if (targetPlotted && peerPlotted.length > 0 && W >= 480) {
+    if (targetPlotted && peerPlotted.length > 0 && W >= 440) {
       let nearest = null;
       let bestDist = Infinity;
       for (const p of peerPlotted) {
@@ -1947,7 +2138,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
           nearest = p;
         }
       }
-      if (nearest && bestDist < 0.25) {
+      if (nearest && bestDist < 0.28) {
         addedBvids.add(nearest.bvid);
         calloutItems.push({
           pt: nearest,
@@ -1957,19 +2148,28 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       }
     }
 
-    // Place labels with greedy candidate offsets & bounding-box collision check
+    // Place labels with edge-aware candidate ordering & CJK-accurate bounding boxes
     const placedBoxes = [];
-    // Reserve space for dots so labels don't sit on top of dots
     for (const p of plotted) {
-      placedBoxes.push({ x1: p._cx - 7, y1: p._cy - 7, x2: p._cx + 7, y2: p._cy + 7 });
+      const rPad = p.is_target ? 13 : 8;
+      placedBoxes.push({ x1: p._cx - rPad, y1: p._cy - rPad, x2: p._cx + rPad, y2: p._cy + rPad });
     }
-    if (hitZoneMinPlay != null && hitZoneMinOnline != null) {
-      const zx = mapX(hitZoneMinPlay);
-      placedBoxes.push({ x1: zx, y1: pad.t, x2: Math.min(W - pad.r, zx + 260), y2: pad.t + 22 });
+    if (zoneLabelBox) {
+      placedBoxes.push({
+        x1: zoneLabelBox.x1 - 3,
+        y1: zoneLabelBox.y1 - 2,
+        x2: zoneLabelBox.x2 + 3,
+        y2: zoneLabelBox.y2 + 3,
+      });
     }
 
     const overlaps = (box) => {
-      if (box.x1 < pad.l + 2 || box.x2 > W - pad.r - 2 || box.y1 < pad.t + 2 || box.y2 > H - pad.b - 2) {
+      if (
+        box.x1 < pad.l + 3 ||
+        box.x2 > W - pad.r - 3 ||
+        box.y1 < pad.t + 3 ||
+        box.y2 > H - pad.b - 3
+      ) {
         return true;
       }
       for (const b of placedBoxes) {
@@ -1980,94 +2180,130 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       return false;
     };
 
-    let calloutsMarkup = '';
-    const candidateOffsets = [
-      [14, -4, 'start'],
-      [-14, -4, 'end'],
-      [14, 16, 'start'],
-      [-14, 16, 'end'],
-      [34, -18, 'start'],
-      [-34, -18, 'end'],
-      [64, 4, 'start'],
-      [-64, 4, 'end'],
-      [24, -36, 'start'],
-      [80, -10, 'start'],
-      [80, 16, 'start'],
-    ];
+    const buildCandidatesForPoint = (pt) => {
+      const nearRight = pt._cx > pad.l + cw * 0.66;
+      const nearTop = pt._cy < pad.t + ch * 0.26;
+      const rightFirst = [
+        [14, nearTop ? 15 : -4, 'start'],
+        [14, nearTop ? -4 : 16, 'start'],
+        [-14, nearTop ? 15 : -4, 'end'],
+        [-14, nearTop ? -4 : 16, 'end'],
+        [18, nearTop ? 28 : -18, 'start'],
+        [-18, nearTop ? 28 : -18, 'end'],
+        [24, nearTop ? -18 : 28, 'start'],
+        [-24, nearTop ? -18 : 28, 'end'],
+        [42, -16, 'start'],
+        [-42, -16, 'end'],
+        [42, 22, 'start'],
+        [-42, 22, 'end'],
+      ];
+      const leftFirst = [
+        [-14, nearTop ? 15 : -4, 'end'],
+        [-14, nearTop ? -4 : 16, 'end'],
+        [-18, nearTop ? 28 : -18, 'end'],
+        [-24, nearTop ? -18 : 28, 'end'],
+        [14, nearTop ? 15 : -4, 'start'],
+        [14, nearTop ? -4 : 16, 'start'],
+        [-42, -16, 'end'],
+        [-42, 22, 'end'],
+        [18, nearTop ? 28 : -18, 'start'],
+        [42, 22, 'start'],
+      ];
+      return nearRight ? leftFirst : rightFirst;
+    };
 
+    let calloutsMarkup = '';
     for (const item of calloutItems) {
-      const estW = Math.min(220, item.text.length * 7.8 + 14);
-      const estH = 16;
+      const fontSize = item.isTarget ? 11 : 10.5;
+      const padX = item.isTarget ? 7 : 5;
+      const pillH = item.isTarget ? 20 : 17;
+      const estW = Math.min(238, Math.ceil(estimateSvgTextWidth(item.text, fontSize) + padX * 2 + 2));
+
       let chosen = null;
-      for (const [dx, dy, anchor] of candidateOffsets) {
+      const candidates = buildCandidatesForPoint(item.pt);
+      for (const [dx, dy, anchor] of candidates) {
         const tx = item.pt._cx + dx;
         const ty = item.pt._cy + dy;
-        const x1 = anchor === 'start' ? tx : tx - estW;
-        const box = { x1, y1: ty - 11, x2: x1 + estW, y2: ty + estH - 11 };
+        const rx = anchor === 'start' ? tx : tx - estW;
+        const ry = ty - (item.isTarget ? 14 : 12);
+        const box = { x1: rx, y1: ry, x2: rx + estW, y2: ry + pillH };
         if (!overlaps(box)) {
-          chosen = { tx, ty, anchor, box };
+          chosen = { tx, ty, rx, ry, anchor, box };
           break;
         }
       }
+
       // Always place target callout even if tight, clamping inside plot bounds
       if (!chosen && item.isTarget) {
-        const anchor = item.pt._cx > pad.l + cw * 0.58 ? 'end' : 'start';
-        const tx = Math.max(
-          pad.l + (anchor === 'end' ? estW + 6 : 8),
-          Math.min(W - pad.r - (anchor === 'start' ? estW + 6 : 8), item.pt._cx + (anchor === 'start' ? 16 : -16))
-        );
-        const ty = Math.max(pad.t + 16, Math.min(H - pad.b - 8, item.pt._cy - 12));
-        const x1 = anchor === 'start' ? tx : tx - estW;
-        chosen = { tx, ty, anchor, box: { x1, y1: ty - 11, x2: x1 + estW, y2: ty + 5 } };
+        const anchor = item.pt._cx > pad.l + cw * 0.56 ? 'end' : 'start';
+        const rawRx = anchor === 'start' ? item.pt._cx + 16 : item.pt._cx - 16 - estW;
+        const rx = Math.max(pad.l + 4, Math.min(W - pad.r - estW - 4, rawRx));
+        const ry = Math.max(pad.t + 4, Math.min(H - pad.b - pillH - 4, item.pt._cy - 10));
+        const tx = anchor === 'start' ? rx : rx + estW;
+        const ty = ry + 14;
+        chosen = { tx, ty, rx, ry, anchor, box: { x1: rx, y1: ry, x2: rx + estW, y2: ry + pillH } };
       }
       if (!chosen) continue;
-      placedBoxes.push(chosen.box);
-      const lineDist = Math.hypot(chosen.tx - item.pt._cx, chosen.ty - item.pt._cy);
-      if (lineDist > 16) {
-        const lx2 = chosen.anchor === 'start' ? chosen.tx - 4 : chosen.tx + 4;
-        calloutsMarkup += `<line x1="${f2(item.pt._cx)}" y1="${f2(item.pt._cy)}" x2="${f2(lx2)}" y2="${f2(chosen.ty - 3)}" stroke="${item.isTarget ? 'var(--sig-pink)' : 'var(--text-muted)'}" stroke-width="${item.isTarget ? '1.5' : '1'}" stroke-dasharray="${item.isTarget ? 'none' : '2 2'}" opacity="${item.isTarget ? '0.95' : '0.65'}" />`;
+
+      placedBoxes.push({
+        x1: chosen.box.x1 - 2,
+        y1: chosen.box.y1 - 2,
+        x2: chosen.box.x2 + 2,
+        y2: chosen.box.y2 + 2,
+      });
+
+      const anchorX = chosen.anchor === 'start' ? chosen.rx : chosen.rx + estW;
+      const midY = chosen.ry + pillH / 2;
+      const lineDist = Math.hypot(anchorX - item.pt._cx, midY - item.pt._cy);
+      if (lineDist > 15) {
+        calloutsMarkup += `<line x1="${f2(item.pt._cx)}" y1="${f2(item.pt._cy)}" x2="${f2(anchorX)}" y2="${f2(midY)}" stroke="${item.isTarget ? 'var(--sig-pink)' : 'var(--text-muted)'}" stroke-width="${item.isTarget ? '1.3' : '1'}" stroke-dasharray="${item.isTarget ? 'none' : '2 2'}" opacity="${item.isTarget ? '0.9' : '0.58'}" />`;
       }
+
       if (item.isTarget) {
-        const pillPadX = 6;
-        const pillW = Math.min(240, item.text.length * 7.4 + pillPadX * 2 + 8);
-        const pillH = 20;
-        const rx = chosen.anchor === 'start' ? chosen.tx - 2 : chosen.tx - pillW + 2;
-        const ry = chosen.ty - 14;
         calloutsMarkup += `
           <g class="bench-target-pill">
-            <rect x="${f2(rx)}" y="${f2(ry)}" width="${f2(pillW)}" height="${pillH}" fill="var(--bg-elevated)" stroke="var(--sig-pink)" stroke-width="1.2" />
-            <text x="${f2(chosen.anchor === 'start' ? rx + pillPadX : rx + pillW - pillPadX)}" y="${f2(chosen.ty)}" text-anchor="${chosen.anchor}" class="bench-callout-target">${escapeText(item.text)}</text>
+            <rect x="${f2(chosen.rx)}" y="${f2(chosen.ry)}" width="${f2(estW)}" height="${pillH}" fill="var(--bg-elevated)" stroke="var(--sig-pink)" stroke-width="1.2" />
+            <text x="${f2(chosen.rx + estW / 2)}" y="${f2(chosen.ry + 14)}" text-anchor="middle" class="bench-callout-target">${escapeText(item.text)}</text>
           </g>
         `;
       } else {
-        calloutsMarkup += `<text x="${f2(chosen.tx)}" y="${f2(chosen.ty)}" text-anchor="${chosen.anchor}" class="bench-callout-peer">${escapeText(item.text)}</text>`;
+        calloutsMarkup += `
+          <g class="bench-peer-callout" pointer-events="none">
+            <rect x="${f2(chosen.rx)}" y="${f2(chosen.ry)}" width="${f2(estW)}" height="${pillH}" fill="var(--bg-surface)" fill-opacity="0.86" />
+            <text x="${f2(chosen.rx + padX)}" y="${f2(chosen.ry + 12)}" text-anchor="start" class="bench-callout-peer">${escapeText(item.text)}</text>
+          </g>
+        `;
       }
     }
 
-    // Points markup (peers first, target reticle on top)
+    // Points markup (low -> mid -> hit -> target reticle on top, crisp surface stroke for cluster separation)
+    const drawOrder = { low: 0, mid: 1, hit: 2, target: 3 };
+    const sortedPlotted = [...plotted].sort(
+      (a, b) => (drawOrder[a.is_target ? 'target' : a.tier] ?? 0) - (drawOrder[b.is_target ? 'target' : b.tier] ?? 0)
+    );
     let dotsMarkup = '';
-    for (const p of plotted) {
+    for (const p of sortedPlotted) {
       const col = tierColors[p.tier] || tierColors.low;
-      const r = p.is_target ? 6.5 : p.tier === 'hit' ? 5.2 : 4.2;
+      const r = p.is_target ? 6.5 : p.tier === 'hit' ? 5.3 : 4.4;
       if (p.is_target) {
         const cx = p._cx;
         const cy = p._cy;
         dotsMarkup += `
           <g class="bench-target-ref-lines" pointer-events="none">
-            <line x1="${pad.l}" y1="${f2(cy)}" x2="${f2(cx)}" y2="${f2(cy)}" stroke="${col}" stroke-opacity="0.35" stroke-width="1" stroke-dasharray="3 3" />
-            <line x1="${f2(cx)}" y1="${f2(cy)}" x2="${f2(cx)}" y2="${H - pad.b}" stroke="${col}" stroke-opacity="0.35" stroke-width="1" stroke-dasharray="3 3" />
+            <line x1="${pad.l}" y1="${f2(cy)}" x2="${f2(cx)}" y2="${f2(cy)}" stroke="${col}" stroke-opacity="0.38" stroke-width="1" stroke-dasharray="3 3" />
+            <line x1="${f2(cx)}" y1="${f2(cy)}" x2="${f2(cx)}" y2="${H - pad.b}" stroke="${col}" stroke-opacity="0.38" stroke-width="1" stroke-dasharray="3 3" />
           </g>
-          <g class="bench-dot-group is-target" data-idx="${p._idx}">
-            <circle class="bench-target-halo" cx="${f2(cx)}" cy="${f2(cy)}" r="15" fill="${col}" fill-opacity="0.22" />
-            <circle cx="${f2(cx)}" cy="${f2(cy)}" r="10.5" fill="none" stroke="${col}" stroke-width="1.4" stroke-dasharray="3 2" />
+          <g class="bench-dot-group is-target" data-idx="${p._idx}" data-bvid="${escapeText(p.bvid || '')}">
+            <circle class="bench-target-halo" cx="${f2(cx)}" cy="${f2(cy)}" r="14.5" fill="${col}" fill-opacity="0.2" />
+            <circle cx="${f2(cx)}" cy="${f2(cy)}" r="10" fill="none" stroke="${col}" stroke-width="1.35" stroke-dasharray="3 2" />
             <polygon points="${f2(cx)},${f2(cy - r - 1.2)} ${f2(cx + r + 1.2)},${f2(cy)} ${f2(cx)},${f2(cy + r + 1.2)} ${f2(cx - r - 1.2)},${f2(cy)}" fill="${col}" stroke="var(--bg-surface)" stroke-width="1.8" />
           </g>
         `;
       } else {
-        const opacity = p.tier === 'low' ? '0.68' : '0.92';
+        const opacity = p.tier === 'low' ? '0.72' : '0.94';
         dotsMarkup += `
-          <g class="bench-dot-group is-peer" data-idx="${p._idx}" role="button" tabindex="-1">
-            <circle class="bench-dot" cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="${r}" fill="${col}" fill-opacity="${opacity}" />
+          <g class="bench-dot-group is-peer" data-idx="${p._idx}" data-bvid="${escapeText(p.bvid || '')}" role="button" tabindex="-1">
+            <circle class="bench-dot" cx="${f2(p._cx)}" cy="${f2(p._cy)}" r="${r}" fill="${col}" fill-opacity="${opacity}" stroke="var(--bg-surface)" stroke-width="1.35" />
           </g>
         `;
       }
@@ -2083,8 +2319,8 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
             <line class="bench-guide-y" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="2 2" />
             <circle class="bench-focus-ring" cx="0" cy="0" r="9.5" fill="none" stroke="var(--sig-cyan)" stroke-width="1.6" />
           </g>
-          <g class="bench-callouts-layer">${calloutsMarkup}</g>
           <g class="bench-dots-layer">${dotsMarkup}</g>
+          <g class="bench-callouts-layer">${calloutsMarkup}</g>
         </svg>
         <div class="bench-hud hidden" aria-hidden="true"></div>
       </div>
@@ -2099,6 +2335,8 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     const hud = container.querySelector('.bench-hud');
     if (!wrap || !svg || !hud) return;
 
+    const onHoverBvid = typeof options.onHoverBvid === 'function' ? options.onHoverBvid : null;
+    const byBvid = new Map(plotted.map((p) => [String(p.bvid || ''), p]));
     let activePoint = null;
 
     const findNearest = (clientX, clientY) => {
@@ -2117,18 +2355,22 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       return best;
     };
 
-    const showHud = (pt) => {
+    const showCrosshairOnly = (pt) => {
+      if (!crosshairLayer || !guideX || !guideY || !focusRing || !pt) return;
+      crosshairLayer.style.display = '';
+      guideX.setAttribute('y1', f2(pt._cy));
+      guideX.setAttribute('y2', f2(pt._cy));
+      guideY.setAttribute('x1', f2(pt._cx));
+      guideY.setAttribute('x2', f2(pt._cx));
+      focusRing.setAttribute('cx', f2(pt._cx));
+      focusRing.setAttribute('cy', f2(pt._cy));
+      focusRing.setAttribute('stroke', tierColors[pt.tier] || 'var(--sig-cyan)');
+    };
+
+    const showHud = (pt, { fromRail = false } = {}) => {
       activePoint = pt;
-      if (crosshairLayer && guideX && guideY && focusRing) {
-        crosshairLayer.style.display = '';
-        guideX.setAttribute('y1', f2(pt._cy));
-        guideX.setAttribute('y2', f2(pt._cy));
-        guideY.setAttribute('x1', f2(pt._cx));
-        guideY.setAttribute('x2', f2(pt._cx));
-        focusRing.setAttribute('cx', f2(pt._cx));
-        focusRing.setAttribute('cy', f2(pt._cy));
-        focusRing.setAttribute('stroke', tierColors[pt.tier] || 'var(--sig-cyan)');
-      }
+      showCrosshairOnly(pt);
+      if (!fromRail && onHoverBvid) onHoverBvid(pt.bvid || null);
 
       const tierLabelMap = {
         target: pt.reached_checkpoint ? '当前视频' : `当前视频（仅 ${pt.age_hours}h）`,
@@ -2171,12 +2413,23 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       svg.style.cursor = !pt.is_target && onSelectVideo ? 'pointer' : 'crosshair';
     };
 
-    const hideHud = () => {
+    const hideHud = ({ fromRail = false } = {}) => {
       activePoint = null;
       if (crosshairLayer) crosshairLayer.style.display = 'none';
       hud.classList.add('hidden');
       svg.style.cursor = 'default';
+      if (!fromRail && onHoverBvid) onHoverBvid(null);
     };
+
+    container._benchHighlightBvid = (bvid) => {
+      const pt = byBvid.get(String(bvid || ''));
+      if (pt) {
+        showHud(pt, { fromRail: true });
+      } else {
+        hideHud({ fromRail: true });
+      }
+    };
+    container._benchClearHighlight = () => hideHud({ fromRail: true });
 
     svg.addEventListener('pointermove', (ev) => {
       const nearest = findNearest(ev.clientX, ev.clientY);
@@ -2186,7 +2439,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
         hideHud();
       }
     });
-    svg.addEventListener('pointerleave', hideHud);
+    svg.addEventListener('pointerleave', () => hideHud());
     svg.addEventListener('click', (ev) => {
       const clicked = findNearest(ev.clientX, ev.clientY) || activePoint;
       if (clicked && !clicked.is_target && onSelectVideo) {
@@ -2307,7 +2560,13 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       maxPlayRaw = Number(targetLive.play);
     }
 
-    const yAxis = buildNiceAxis(maxPlayRaw, 4);
+    const yAxis = buildTightAxis(maxPlayRaw, {
+      targetTicks: 5,
+      headroomRatio: 0.08,
+      minHeadroomRatio: Math.max(0.06, 18 / ch),
+      maxOvershootRatio: 1.16,
+      integerOnly: true,
+    });
     const nCols = checkpoints.length;
     const colW = cw / nCols;
     const colCenterX = (idx) => pad.l + (idx + 0.5) * colW;
