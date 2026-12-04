@@ -1,8 +1,12 @@
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import time
 
 from fastapi.testclient import TestClient
 
+from app.config import STATIC_DIR
 from app.database import Database
 from app.main import create_app
 
@@ -186,3 +190,68 @@ def test_multi_window_snapshots_batch_dashboard_and_video_detail(tmp_path: Path)
         assert len(ddata["history"]) == 4
         assert ddata["benchmark"] is not None
         assert ddata["benchmark"]["bvid"] == "BV1perfA1"
+
+
+def test_frontend_es_modules_parse_cleanly_and_versions_match():
+    """Guard against ESM SyntaxErrors (e.g. duplicate top-level functions) and mismatched cache tags."""
+    es_modules = [
+        STATIC_DIR / "app.js",
+        STATIC_DIR / "charts.js",
+        STATIC_DIR / "motion.js",
+        STATIC_DIR / "cache-store.js",
+        STATIC_DIR / "demo-data.js",
+    ]
+    top_decl_re = re.compile(r"^(?:export\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)\b")
+    for mod_path in es_modules:
+        seen: dict[str, int] = {}
+        for lineno, line in enumerate(mod_path.read_text(encoding="utf-8").splitlines(), start=1):
+            match = top_decl_re.match(line)
+            if match:
+                name = match.group(1)
+                assert name not in seen, (
+                    f"Duplicate top-level declaration '{name}' in {mod_path.name} "
+                    f"(lines {seen[name]} and {lineno})"
+                )
+                seen[name] = lineno
+
+    # Verify all ?v=... cache-busting query versions and SW cache names stay synchronized
+    version_files = [
+        STATIC_DIR / "index.html",
+        STATIC_DIR / "app.js",
+        STATIC_DIR / "charts.js",
+        STATIC_DIR / "sw.js",
+    ]
+    found_versions: set[str] = set()
+    for path in version_files:
+        text = path.read_text(encoding="utf-8")
+        found_versions.update(re.findall(r"\?v=([0-9a-zA-Z_-]+)", text))
+    assert len(found_versions) == 1, f"Mismatched static asset versions: {sorted(found_versions)}"
+    active_ver = next(iter(found_versions))
+    sw_text = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
+    assert f"bilipulse-shell-v{active_ver}" in sw_text
+    assert f"bilipulse-assets-v{active_ver}" in sw_text
+
+    # When Node.js is available, perform strict ES Module parsing via vm.SourceTextModule
+    node_bin = shutil.which("node")
+    if node_bin:
+        mod_list = [str(p) for p in es_modules]
+        check_js = (
+            "const fs=require('fs'),vm=require('vm');"
+            "for(const f of JSON.parse(process.argv[1])){"
+            "new vm.SourceTextModule(fs.readFileSync(f,'utf8'),{identifier:f});"
+            "}"
+        )
+        res = subprocess.run(
+            [node_bin, "--experimental-vm-modules", "-e", check_js, __import__("json").dumps(mod_list)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"ESM parse failed:\n{res.stderr}"
+        sw_res = subprocess.run(
+            [node_bin, "--check", str(STATIC_DIR / "sw.js")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sw_res.returncode == 0, f"sw.js syntax check failed:\n{sw_res.stderr}"

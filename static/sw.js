@@ -5,32 +5,37 @@
  * - /api/* and SSE (/api/events): Always bypass SW completely
  */
 
-const CACHE_VERSION = "bilipulse-shell-v20261204a";
-const ASSET_CACHE = "bilipulse-assets-v20261204a";
+const CACHE_VERSION = "bilipulse-shell-v20261204b";
+const ASSET_CACHE = "bilipulse-assets-v20261204b";
 const ALLOWED_CACHES = new Set([CACHE_VERSION, ASSET_CACHE]);
 
 const PRECACHE_URLS = [
-  "/",
-  "/static/tokens-layout.css?v=20261204a",
-  "/static/styles.css?v=20261204a",
-  "/static/app.js?v=20261204a",
-  "/static/cache-store.js?v=20261204a",
-  "/static/charts.js?v=20261204a",
-  "/static/motion.js?v=20261204a",
+  "/static/tokens-layout.css?v=20261204b",
+  "/static/styles.css?v=20261204b",
+  "/static/app.js?v=20261204b",
+  "/static/cache-store.js?v=20261204b",
+  "/static/charts.js?v=20261204b",
+  "/static/motion.js?v=20261204b",
 ];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches
-      .open(ASSET_CACHE)
-      .then((cache) =>
+    Promise.all([
+      caches
+        .open(CACHE_VERSION)
+        .then((cache) =>
+          cache
+            .add(new Request("/", { credentials: "same-origin", cache: "no-cache" }))
+            .catch(() => {})
+        ),
+      caches.open(ASSET_CACHE).then((cache) =>
         Promise.allSettled(
           PRECACHE_URLS.map((url) =>
             cache.add(new Request(url, { credentials: "same-origin" }))
           )
         )
-      )
-      .then(() => self.skipWaiting())
+      ),
+    ]).then(() => self.skipWaiting())
   );
 });
 

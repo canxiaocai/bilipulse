@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261204a";
+} from "./charts.js?v=20261204b";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261204a";
+} from "./motion.js?v=20261204b";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -28,7 +28,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261204a";
+} from "./cache-store.js?v=20261204b";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -36,7 +36,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261204a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261204b").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -8305,6 +8305,10 @@ function scheduleIdlePrewarm(activeUid) {
 /* ---------- Application Boot ---------- */
 
 async function init() {
+  window.__biliAppBooted = true;
+  try {
+    sessionStorage.removeItem("bilipulse_sw_recover");
+  } catch {}
   applyTheme(getStoredTheme(), false);
   sidebarDrawerCtrl = setupResponsiveSidebar();
   wireCopyButtons();

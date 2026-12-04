@@ -4,7 +4,7 @@
  * ResizeObserver crisp re-layout, linked crosshair sync, and sharp 0px / 45deg geometry.
  */
 
-import { prefersReducedMotion } from './motion.js?v=20261204a';
+import { prefersReducedMotion } from './motion.js?v=20261204b';
 
 /** @type {WeakMap<HTMLElement, object>} */
 const containerRegistry = new WeakMap();
@@ -563,8 +563,8 @@ function estimateSvgTextWidth(str, fontSize = 10) {
   for (const ch of String(str ?? '')) {
     if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch)) {
       w += fontSize * 1.04;
-    } else if (/[.,:;!|'\s]/.test(ch)) {
-      w += fontSize * 0.36;
+    } else if (/[.,:;!|'·/\s]/.test(ch)) {
+      w += fontSize * 0.4;
     } else {
       w += fontSize * 0.64;
     }
@@ -1745,27 +1745,6 @@ function buildNiceAxis(maxRaw, targetTicks = 5) {
     ticks.push(Math.round(v));
   }
   return { max, ticks };
-}
-
-/**
- * Estimates SVG text width accounting for wider CJK glyphs vs Latin/digits.
- * @param {string} text
- * @param {number} [fontSize]
- * @returns {number}
- */
-function estimateSvgTextWidth(text, fontSize = 10.5) {
-  let width = 0;
-  for (const ch of String(text || '')) {
-    const code = ch.charCodeAt(0);
-    if (code > 0x2e7f) {
-      width += fontSize * 1.02;
-    } else if (ch === ' ' || ch === '.' || ch === ',' || ch === ':' || ch === '·' || ch === '/') {
-      width += fontSize * 0.44;
-    } else {
-      width += fontSize * 0.62;
-    }
-  }
-  return width;
 }
 
 /**
