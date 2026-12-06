@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261204b";
+} from "./charts.js?v=20261206a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261204b";
+} from "./motion.js?v=20261206a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -28,7 +28,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261204b";
+} from "./cache-store.js?v=20261206a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -36,7 +36,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261204b").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261206a").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -5412,9 +5412,16 @@ function renderEarningsModal(data) {
     }
   }
 
-  const tagPill = document.getElementById("earningsTagPill");
-  if (tagPill) {
-    tagPill.textContent = `# ${period.tag || "崩坏：因缘精灵创作者激励计划"}`;
+  const periodTags =
+    Array.isArray(period.tags) && period.tags.length > 0
+      ? period.tags.map((t) => String(t || "").trim()).filter(Boolean)
+      : [String(period.tag || "崩坏：因缘精灵创作者激励计划")];
+
+  const tagPillsEl = document.getElementById("earningsTagPills");
+  if (tagPillsEl) {
+    tagPillsEl.innerHTML = periodTags
+      .map((tag) => `<span class="earnings-tag-pill mono"># ${escapeHtml(tag)}</span>`)
+      .join("");
   }
 
   const updatedMeta = document.getElementById("earningsUpdatedMeta");
@@ -5574,7 +5581,8 @@ function renderEarningsModal(data) {
         Number(summary.tags_unsynced_count || 0) > 0
           ? `（当前有 ${summary.tags_unsynced_count} 条活动期稿件尚未拉取标签，可点击右上角「立即同步」）`
           : "";
-      listEl.innerHTML = `<div class="chart-empty mono">暂未检测到活动期内带「${escapeHtml(period.tag || "")}」标签的稿件${escapeHtml(unsyncedNote)}</div>`;
+      const tagLabels = periodTags.map((t) => `「${t}」`).join(" / ");
+      listEl.innerHTML = `<div class="chart-empty mono">暂未检测到活动期内带${escapeHtml(tagLabels)}标签的稿件${escapeHtml(unsyncedNote)}</div>`;
     } else {
       listEl.innerHTML = videos
         .map((v) => {

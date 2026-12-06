@@ -17,6 +17,7 @@ from app.main import create_app
 BJT_TZ = timezone(timedelta(hours=8))
 OWNER_UID = "3690980052044072"
 TARGET_TAG = "崩坏：因缘精灵创作者激励计划"
+SECONDARY_TAG = "因缘灵感补给站"
 
 
 def _ts(year: int, month: int, day: int, hour: int = 12) -> int:
@@ -206,6 +207,54 @@ def test_earnings_tiered_cpm_and_rules_math():
     assert res_12["summary"]["settled_payout"] == 3600.0  # capped at 200k until avg likes >= 3000
 
 
+    # 4) Multiple campaign tags: secondary tag matches and dual-tagged video is counted once
+    videos_multi_tag = [
+        {
+            "bvid": "BV1primary001",
+            "title": "Primary tag only",
+            "pubdate": _ts(2026, 11, 28),
+            "play_count": 10_000,
+            "like_count": 1_200,
+            "reply_count": 40,
+            "tags": [TARGET_TAG],
+            "tags_synced_at": "2026-12-06T12:00:00+08:00",
+        },
+        {
+            "bvid": "BV1second0001",
+            "title": "Secondary tag only",
+            "pubdate": _ts(2026, 12, 6),
+            "play_count": 4_000,
+            "like_count": 500,
+            "reply_count": 20,
+            "tags": [SECONDARY_TAG, "日常"],
+            "tags_synced_at": "2026-12-06T12:00:00+08:00",
+        },
+        {
+            "bvid": "BV1both000001",
+            "title": "Both campaign tags",
+            "pubdate": _ts(2026, 12, 6, 18),
+            "play_count": 6_000,
+            "like_count": 800,
+            "reply_count": 30,
+            "tags": [TARGET_TAG, SECONDARY_TAG],
+            "tags_synced_at": "2026-12-06T12:00:00+08:00",
+        },
+    ]
+    res_multi = compute_campaign_earnings(
+        campaign, videos_multi_tag, uid=OWNER_UID, now_ts=_ts(2026, 12, 7)
+    )
+    assert res_multi["period"]["tag"] == TARGET_TAG
+    assert res_multi["period"]["tags"] == [TARGET_TAG, SECONDARY_TAG]
+    assert res_multi["summary"]["matched_video_count"] == 3
+    assert res_multi["summary"]["qualified_video_count"] == 3
+    assert res_multi["summary"]["total_play"] == 20_000
+    assert res_multi["summary"]["estimated_payout"] == 360.0
+    matched_by_bvid = {v["bvid"]: v["matched_tags"] for v in res_multi["videos"]}
+    assert matched_by_bvid["BV1primary001"] == [TARGET_TAG]
+    assert matched_by_bvid["BV1second0001"] == [SECONDARY_TAG]
+    assert matched_by_bvid["BV1both000001"] == [TARGET_TAG, SECONDARY_TAG]
+
+
 def test_earnings_api_protection_owner_restriction_refresh_and_freeze(
     tmp_path: Path, monkeypatch
 ):
@@ -263,6 +312,7 @@ def test_earnings_api_protection_owner_restriction_refresh_and_freeze(
         data = r.json()
         assert data["uid"] == OWNER_UID
         assert data["period"]["id"] == DEFAULT_CAMPAIGN_ID
+        assert data["period"]["tags"] == [TARGET_TAG, SECONDARY_TAG]
         assert data["summary"]["qualified_video_count"] == 1
         assert data["summary"]["total_play"] == 5000
         assert data["summary"]["estimated_payout"] == 90.0

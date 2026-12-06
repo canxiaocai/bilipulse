@@ -38,7 +38,19 @@ class EarningsCampaign:
     max_payout: float
     max_billable_play: int
     tiers: tuple[EarningsTier, ...]
+    tags: tuple[str, ...] = ()
     include_viral_bonus: bool = False
+
+    @property
+    def match_tags(self) -> tuple[str, ...]:
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw in (*self.tags, self.tag):
+            clean = str(raw or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                ordered.append(clean)
+        return tuple(ordered)
 
 
 def _bjt_ts(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> int:
@@ -81,6 +93,7 @@ EARNINGS_CAMPAIGNS: tuple[EarningsCampaign, ...] = (
         name="第一期 · 崩坏：因缘精灵创作者激励计划",
         short_name="第一期",
         tag="崩坏：因缘精灵创作者激励计划",
+        tags=("崩坏：因缘精灵创作者激励计划", "因缘灵感补给站"),
         start_date="2026-11-27",
         end_date="2026-12-15",
         start_ts=_bjt_ts(2026, 11, 27, 0, 0, 0),
@@ -128,6 +141,7 @@ def list_campaign_summaries(now_ts: Optional[int] = None) -> list[dict[str, Any]
                 "name": c.name,
                 "short_name": c.short_name,
                 "tag": c.tag,
+                "tags": list(c.match_tags),
                 "start_date": c.start_date,
                 "end_date": c.end_date,
                 "status": status,
@@ -241,7 +255,7 @@ def compute_campaign_earnings(
     period_videos: list[dict[str, Any]] = []
     tags_unsynced_count = 0
     matched_videos: list[dict[str, Any]] = []
-    target_tag = campaign.tag.strip()
+    target_tags = campaign.match_tags
 
     for raw in videos:
         pubdate = int(raw.get("pubdate") or 0)
@@ -251,8 +265,9 @@ def compute_campaign_earnings(
         if not raw.get("tags_synced_at"):
             tags_unsynced_count += 1
         tags = parse_video_tags(raw.get("tags") if "tags" in raw else raw.get("tags_json"))
-        if target_tag in tags:
-            matched_videos.append({**raw, "_parsed_tags": tags})
+        matched_tags = [t for t in target_tags if t in tags]
+        if matched_tags:
+            matched_videos.append({**raw, "_parsed_tags": tags, "_matched_tags": matched_tags})
 
     qualified_raw: list[dict[str, Any]] = []
     pending_raw: list[dict[str, Any]] = []
@@ -399,6 +414,7 @@ def compute_campaign_earnings(
                 "in_top10_likes": bvid in top_liked_bvids,
                 "engagement_rate": v_engagement,
                 "allocated_estimated_payout": allocated_est,
+                "matched_tags": list(item.get("_matched_tags") or []),
                 "stats_synced_at": item.get("stats_synced_at"),
                 "tags_synced_at": item.get("tags_synced_at"),
             }
@@ -411,6 +427,7 @@ def compute_campaign_earnings(
             "name": campaign.name,
             "short_name": campaign.short_name,
             "tag": campaign.tag,
+            "tags": list(campaign.match_tags),
             "start_date": campaign.start_date,
             "end_date": campaign.end_date,
             "start_ts": campaign.start_ts,

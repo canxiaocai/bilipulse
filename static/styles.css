@@ -5613,6 +5613,13 @@ dialog.earnings-modal {
   font-size: 12px;
 }
 
+.earnings-tag-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .earnings-tag-pill {
   display: inline-flex;
   align-items: center;
