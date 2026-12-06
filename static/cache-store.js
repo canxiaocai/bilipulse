@@ -17,7 +17,7 @@ const etagMemoryCache = new Map();
 
 /* ---------- Synchronous Boot Snapshot (localStorage) ---------- */
 
-export function readBootSnapshot(expectedUid = "") {
+export function readBootSnapshot(expectedUid = "", expectedHours = 24) {
   try {
     const raw = localStorage.getItem(BOOT_STORAGE_KEY);
     if (!raw) return null;
@@ -28,6 +28,13 @@ export function readBootSnapshot(expectedUid = "") {
     }
     const cachedUid = String(parsed.uid || parsed.dashboard?.settings?.uid || "").trim();
     if (expectedUid && cachedUid && cachedUid !== expectedUid) {
+      return null;
+    }
+    if (
+      expectedHours != null &&
+      typeof parsed.hours === "number" &&
+      parsed.hours !== Number(expectedHours)
+    ) {
       return null;
     }
     return parsed;
@@ -47,10 +54,12 @@ export function writeBootSnapshot(uid, dashboard, hours = 24) {
     const compactSnaps = Array.isArray(dashboard.snapshots)
       ? dashboard.snapshots.slice(-480)
       : [];
+    const rawHours = Number(hours);
+    const normalizedHours = Number.isFinite(rawHours) && rawHours >= 0 ? Math.round(rawHours) : 24;
     const payload = {
       v: 1,
       uid: cleanUid,
-      hours: Math.max(0, Math.round(Number(hours) || 24)),
+      hours: normalizedHours,
       savedAtMs: Date.now(),
       dashboard: {
         settings: dashboard.settings || null,
@@ -163,6 +172,53 @@ export async function idbGetAllRecent(maxAgeMs = IDB_MAX_AGE_MS) {
     });
   } catch {
     return [];
+  }
+}
+
+export async function idbDelete(key) {
+  const db = await openIdb();
+  if (!db) return;
+  try {
+    await new Promise((resolve) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).delete(String(key));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {
+    // Ignore IDB delete errors
+  }
+}
+
+export async function idbDeleteByPrefix(prefix) {
+  const cleanPrefix = String(prefix || "");
+  if (!cleanPrefix) return;
+  const db = await openIdb();
+  if (!db) return;
+  try {
+    await new Promise((resolve) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const store = tx.objectStore(IDB_STORE);
+      const range =
+        typeof IDBKeyRange !== "undefined"
+          ? IDBKeyRange.bound(cleanPrefix, `${cleanPrefix}\uffff`)
+          : null;
+      const req = range ? store.openCursor(range) : store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        if (String(cursor.key).startsWith(cleanPrefix)) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {
+    // Ignore IDB delete-by-prefix errors
   }
 }
 

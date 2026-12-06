@@ -17,6 +17,10 @@ from app.models import AdminAuthStatus, SettingsOut, SettingsUpdate
 router = APIRouter(prefix="/api", tags=["settings"])
 
 
+def _is_valid_uid(raw_uid: str) -> bool:
+    return bool(raw_uid) and raw_uid.isascii() and raw_uid.isdigit() and int(raw_uid) > 0
+
+
 class TestConnectionRequest(BaseModel):
     uid: str
     cookie: Optional[str] = None
@@ -52,12 +56,18 @@ async def update_settings(
 
     if body.uid is not None:
         clean_uid = body.uid.strip()
-        if clean_uid and not clean_uid.isdigit():
-            raise HTTPException(status_code=400, detail="UID 必须是纯数字")
+        if clean_uid and not _is_valid_uid(clean_uid):
+            raise HTTPException(status_code=400, detail="UID 必须是正整数")
         updates["uid"] = clean_uid
         if clean_uid != old_uid:
-            updates["account_name"] = ""
-            updates["account_face"] = ""
+            existing_acc = (
+                await asyncio.to_thread(db.get_account, clean_uid)
+                if clean_uid
+                else None
+            )
+            if existing_acc is None:
+                updates["account_name"] = ""
+                updates["account_face"] = ""
 
     if body.cookie is not None:
         updates["cookie"] = body.cookie.strip()
@@ -141,7 +151,7 @@ async def update_settings(
 async def test_connection(request: Request, body: TestConnectionRequest) -> dict[str, Any]:
     db = request.app.state.db
     uid = body.uid.strip()
-    if not uid or not uid.isdigit():
+    if not _is_valid_uid(uid):
         raise HTTPException(status_code=400, detail="请输入有效的纯数字 B站 UID")
 
     if body.cookie is not None:
@@ -190,23 +200,44 @@ async def trigger_crawl_now(
     scheduler_mgr = request.app.state.scheduler
 
     target_uid = uid.strip() if uid is not None else None
-    if target_uid is not None and target_uid and not target_uid.isdigit():
-        raise HTTPException(status_code=400, detail="UID 必须是纯数字")
+    if target_uid is not None and target_uid and not _is_valid_uid(target_uid):
+        raise HTTPException(status_code=400, detail="UID 必须是正整数")
 
     if background:
-        resolved_uid = (
-            target_uid
-            if target_uid is not None
-            else (await asyncio.to_thread(db.get_setting, "uid", "")).strip()
-        )
-        if not resolved_uid or not resolved_uid.isdigit():
+        def _resolve_and_verify() -> tuple[str, bool]:
+            with db.read_session():
+                current_uid = db.get_setting("uid", "").strip()
+                eff_uid = target_uid if target_uid is not None else current_uid
+                if not _is_valid_uid(eff_uid):
+                    return eff_uid, False
+                exists = (db.get_account(eff_uid) is not None) or (eff_uid == current_uid)
+                return eff_uid, exists
+
+        resolved_uid, uid_exists = await asyncio.to_thread(_resolve_and_verify)
+        if not _is_valid_uid(resolved_uid):
             raise HTTPException(status_code=400, detail="请先配置有效的纯数字 B站 UID")
-        if crawl_service.is_crawling:
+        if not uid_exists:
+            raise HTTPException(status_code=404, detail="未找到该监控账号")
+        if crawl_service.is_crawling or getattr(request.app.state, "_bg_crawl_pending", False):
             raise HTTPException(status_code=409, detail="已有采集任务正在进行中")
-        scheduler_mgr.spawn_background_task(
-            crawl_service.run_crawl(force_sync_videos=force_sync_videos, uid=resolved_uid),
-            name=f"manual_crawl_{resolved_uid}",
-        )
+        request.app.state._bg_crawl_pending = True
+
+        async def _run_bg_crawl() -> None:
+            try:
+                await crawl_service.run_crawl(
+                    force_sync_videos=force_sync_videos, uid=resolved_uid
+                )
+            finally:
+                request.app.state._bg_crawl_pending = False
+
+        try:
+            scheduler_mgr.spawn_background_task(
+                _run_bg_crawl(),
+                name=f"manual_crawl_{resolved_uid}",
+            )
+        except Exception:
+            request.app.state._bg_crawl_pending = False
+            raise
         return {
             "accepted": True,
             "background": True,

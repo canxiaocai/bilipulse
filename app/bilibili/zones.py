@@ -450,6 +450,16 @@ _DYNAMIC_V2_PRIMARY: dict[int, str] = {}
 _DYNAMIC_V2_SUB: dict[int, tuple[int, str]] = {}
 
 
+def _safe_zone_tid(raw: Any) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, val)
+
+
 def merge_channel_kv(channel_kv: list[dict[str, Any]]) -> int:
     """Merge live channelKv entries from Bilibili into the runtime V2 zone registry."""
     if not isinstance(channel_kv, list):
@@ -459,15 +469,15 @@ def merge_channel_kv(channel_kv: list[dict[str, Any]]) -> int:
         for ch in channel_kv:
             if not isinstance(ch, dict):
                 continue
-            raw_pid = ch.get("tid")
+            pid = _safe_zone_tid(ch.get("tid"))
             pname = str(ch.get("name") or "").strip()
-            try:
-                pid = int(raw_pid)
-            except (TypeError, ValueError):
-                continue
             if pid <= 0 or not pname:
                 continue
-            if _DYNAMIC_V2_PRIMARY.get(pid) != pname and V2_PRIMARY_ZONES.get(pid) != pname:
+            # Maintain disjointness: never overwrite a known sub-zone ID as primary
+            if pid in V2_SUB_ZONES or pid in _DYNAMIC_V2_SUB:
+                continue
+            old_eff_primary = _DYNAMIC_V2_PRIMARY.get(pid, V2_PRIMARY_ZONES.get(pid))
+            if old_eff_primary != pname:
                 added += 1
             _DYNAMIC_V2_PRIMARY[pid] = pname
 
@@ -477,16 +487,16 @@ def merge_channel_kv(channel_kv: list[dict[str, Any]]) -> int:
             for sub in subs:
                 if not isinstance(sub, dict):
                     continue
-                raw_sid = sub.get("tid")
+                sid = _safe_zone_tid(sub.get("tid"))
                 sname = str(sub.get("name") or "").strip()
-                try:
-                    sid = int(raw_sid)
-                except (TypeError, ValueError):
-                    continue
                 if sid <= 0 or not sname:
                     continue
+                # Maintain disjointness between primary and sub TIDs
+                if sid == pid or sid in V2_PRIMARY_ZONES or sid in _DYNAMIC_V2_PRIMARY:
+                    continue
                 entry = (pid, sname)
-                if _DYNAMIC_V2_SUB.get(sid) != entry and V2_SUB_ZONES.get(sid) != entry:
+                old_eff_sub = _DYNAMIC_V2_SUB.get(sid, V2_SUB_ZONES.get(sid))
+                if old_eff_sub != entry:
                     added += 1
                 _DYNAMIC_V2_SUB[sid] = entry
     return added
@@ -494,10 +504,7 @@ def merge_channel_kv(channel_kv: list[dict[str, Any]]) -> int:
 
 def has_known_v2_tid(tid_v2: int) -> bool:
     """Return True if tid_v2 exists in either the static or dynamically merged V2 registry."""
-    try:
-        val = int(tid_v2 or 0)
-    except (TypeError, ValueError):
-        return False
+    val = _safe_zone_tid(tid_v2)
     if val <= 0:
         return False
     with _ZONE_LOCK:
@@ -517,14 +524,8 @@ def resolve_video_zone(
     tname_v2: str = "",
 ) -> dict[str, str]:
     """Resolve primary and secondary partition names, preferring Bilibili V2 (tid_v2) with V1 fallback."""
-    try:
-        v2_id = max(0, int(tid_v2 or 0))
-    except (TypeError, ValueError):
-        v2_id = 0
-    try:
-        v1_id = max(0, int(tid or 0))
-    except (TypeError, ValueError):
-        v1_id = 0
+    v2_id = _safe_zone_tid(tid_v2)
+    v1_id = _safe_zone_tid(tid)
 
     clean_tname_v2 = str(tname_v2 or "").strip()
     clean_tname = str(tname or "").strip()
@@ -551,13 +552,9 @@ def resolve_video_zone(
                     "zone_sub": clean_tname_v2,
                     "zone_version": "v2",
                 }
-        if clean_tname_v2:
-            return {
-                "zone_primary": "",
-                "zone_sub": clean_tname_v2,
-                "zone_version": "v2",
-            }
 
+    # Prefer known V1 primary+sub fallback before falling back to primary-less unknown tname_v2,
+    # keeping /api/video-zone/lookup and DB-backed /api/videos resolution consistent.
     if v1_id > 0:
         v1_entry = V1_ZONES.get(v1_id)
         if v1_entry is not None:
@@ -567,11 +564,19 @@ def resolve_video_zone(
                 "zone_sub": clean_tname or sub_name,
                 "zone_version": "v1",
             }
-        if clean_tname:
-            return {
-                "zone_primary": "",
-                "zone_sub": clean_tname,
-                "zone_version": "v1",
-            }
+
+    if v2_id > 0 and clean_tname_v2:
+        return {
+            "zone_primary": "",
+            "zone_sub": clean_tname_v2,
+            "zone_version": "v2",
+        }
+
+    if v1_id > 0 and clean_tname:
+        return {
+            "zone_primary": "",
+            "zone_sub": clean_tname,
+            "zone_version": "v1",
+        }
 
     return {"zone_primary": "", "zone_sub": "", "zone_version": ""}

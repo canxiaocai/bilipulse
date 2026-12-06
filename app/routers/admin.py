@@ -8,9 +8,11 @@ from app.auth import (
     get_admin_auth_info,
     get_admin_status_payload,
     refresh_admin_session_cookie_if_needed,
+    revoke_session_token,
     set_admin_session_cookie,
     verify_admin_password,
 )
+from app.config import ADMIN_SESSION_COOKIE_NAME
 from app.models import AdminAuthStatus, AdminVerifyRequest
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -40,14 +42,19 @@ async def verify_admin(
             **payload,
         }
 
-    limiter.check_allowed(request)
+    limiter.acquire_attempt(request)
+    verified = False
+    try:
+        verified = await asyncio.to_thread(verify_admin_password, db, body.password)
+    finally:
+        limiter.release_attempt(request, failed=not verified)
 
-    if not await asyncio.to_thread(verify_admin_password, db, body.password):
-        limiter.record_failure(request)
+    if not verified:
         raise HTTPException(status_code=401, detail="管理员密码错误，请重试")
 
-    limiter.reset(request)
-    set_admin_session_cookie(response, db, request, remember=body.remember)
+    await asyncio.to_thread(
+        set_admin_session_cookie, response, db, request, remember=body.remember
+    )
     return {
         "ok": True,
         "enabled": True,
@@ -58,7 +65,11 @@ async def verify_admin(
 
 @router.post("/logout")
 async def logout_admin(request: Request, response: Response) -> dict[str, Any]:
-    clear_admin_session_cookie(response)
+    db = request.app.state.db
+    token = request.cookies.get(ADMIN_SESSION_COOKIE_NAME, "")
+    if token:
+        await asyncio.to_thread(revoke_session_token, db, token)
+    clear_admin_session_cookie(response, request)
     payload = await asyncio.to_thread(
         lambda: get_admin_status_payload(request, force_unauthenticated=True)
     )

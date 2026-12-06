@@ -3,6 +3,7 @@ import asyncio
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
+from app.auth import is_request_authenticated
 from app.bilibili.client import BilibiliAPIError, BilibiliClient, parse_video_identifier
 from app.models import VideoZoneLookupOut
 
@@ -30,6 +31,10 @@ async def lookup_video_zone(
     """One-off stateless query for any Bilibili video's partition and metadata."""
     response.headers["Cache-Control"] = "no-store"
 
+    lookup_limiter = getattr(request.app.state, "zone_lookup_rate_limiter", None)
+    if lookup_limiter is not None:
+        lookup_limiter.check_and_record(request)
+
     parsed = parse_video_identifier(q)
     if not parsed:
         raise HTTPException(
@@ -38,7 +43,10 @@ async def lookup_video_zone(
         )
 
     db = request.app.state.db
-    cookie = (await asyncio.to_thread(db.get_setting, "cookie", "")).strip()
+    # Only use the configured private Bilibili cookie for authenticated admins;
+    # unauthenticated public lookups query anonymously so private session cookies cannot be abused.
+    is_admin = await asyncio.to_thread(is_request_authenticated, request)
+    cookie = (await asyncio.to_thread(db.get_setting, "cookie", "")).strip() if is_admin else ""
 
     try:
         async with BilibiliClient(cookie=cookie) as client:

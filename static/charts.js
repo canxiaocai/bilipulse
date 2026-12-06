@@ -4,7 +4,7 @@
  * ResizeObserver crisp re-layout, linked crosshair sync, and sharp 0px / 45deg geometry.
  */
 
-import { prefersReducedMotion } from './motion.js?v=20261206a';
+import { prefersReducedMotion } from './motion.js?v=20261207a';
 
 /** @type {WeakMap<HTMLElement, object>} */
 const containerRegistry = new WeakMap();
@@ -146,7 +146,11 @@ function normalizePoints(points) {
     };
   });
 
-  if (allValidTime && mapped.length > 1) {
+  if (!allValidTime) {
+    for (let i = 0; i < mapped.length; i += 1) {
+      mapped[i].hasValidTime = false;
+    }
+  } else if (mapped.length > 1) {
     let needsSort = false;
     for (let i = 1; i < mapped.length; i += 1) {
       if (mapped[i].tsMs < mapped[i - 1].tsMs) {
@@ -159,6 +163,7 @@ function normalizePoints(points) {
     }
   }
 
+  mapped.allValidTime = allValidTime;
   return mapped;
 }
 
@@ -620,10 +625,14 @@ function findPeerSyncIndex(peerPoints, targetTsMs, sourceRatio) {
   const n = peerPoints.length;
   if (n <= 1) return 0;
 
+  const allValidTime =
+    peerPoints.allValidTime !== undefined
+      ? Boolean(peerPoints.allValidTime)
+      : peerPoints.every((p) => p.hasValidTime);
+
   if (
     Number.isFinite(targetTsMs) &&
-    peerPoints[0].hasValidTime &&
-    peerPoints[n - 1].hasValidTime &&
+    allValidTime &&
     peerPoints[n - 1].tsMs > peerPoints[0].tsMs
   ) {
     let lo = 0;
@@ -748,14 +757,36 @@ export function renderTelemetryChart(container, points, options = {}) {
     typeof document !== 'undefined'
       ? document.documentElement?.dataset?.theme || 'dark'
       : 'dark';
-  const lastPt = normalized.length > 0 ? normalized[normalized.length - 1] : null;
-  const firstPt = normalized.length > 0 ? normalized[0] : null;
-  const midPt = normalized.length > 2 ? normalized[normalized.length >> 1] : null;
-  const dataSig = `${themeKey}|${channelColor}|${normalized.length}|${firstPt?.tsMs ?? ''}:${firstPt?.value ?? ''}|${midPt?.tsMs ?? ''}:${midPt?.value ?? ''}|${lastPt?.tsMs ?? ''}:${lastPt?.value ?? ''}|${emptyText}`;
+  let h1 = 2166136261 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const p = normalized[i];
+    const vInt = Math.round(p.value * 1000) | 0;
+    const tLow = Math.trunc(p.tsMs) | 0;
+    const tHigh = Math.trunc(p.tsMs / 4294967296) | 0;
+    h1 = Math.imul(h1 ^ vInt, 16777619) >>> 0;
+    h1 = Math.imul(h1 ^ tLow, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ tHigh, 2246822519) >>> 0;
+    h2 = Math.imul(h2 ^ ((vInt + i) | 0), 3266489917) >>> 0;
+    if (p.raw !== undefined) {
+      for (let c = 0; c < p.raw.length; c += 1) {
+        h1 = Math.imul(h1 ^ p.raw.charCodeAt(c), 16777619) >>> 0;
+      }
+    }
+    if (p.hudTime !== undefined) {
+      for (let c = 0; c < p.hudTime.length; c += 1) {
+        h2 = Math.imul(h2 ^ p.hudTime.charCodeAt(c), 2246822519) >>> 0;
+      }
+    }
+  }
+  const syncKey = syncGroup ? String(syncGroup) : '';
+  const dataSig = `${themeKey}|${channelColor}|${label}|${syncKey}|${emptyText}|${normalized.length}|${h1.toString(36)}:${h2.toString(36)}`;
 
   const existing = containerRegistry.get(container);
   if (existing && !existing.disposed && existing.dataSig === dataSig && !animate) {
-    // Exact same telemetry series, theme, and channel already rendered — skip full SVG rebuild
+    // Exact same telemetry series, theme, and channel already rendered — refresh callbacks & skip SVG rebuild
+    existing.onHover = typeof onHover === 'function' ? onHover : null;
+    existing.formatValue = formatValue;
     return;
   }
   if (existing) {
@@ -972,7 +1003,8 @@ export function renderTelemetryChart(container, points, options = {}) {
     const tMin = normalized[0].tsMs;
     const tMax = normalized[n - 1].tsMs;
     const timeSpanMs = Math.max(0, tMax - tMin);
-    const isMultiDay = timeSpanMs > 24 * 3600 * 1000 + 60 * 1000;
+    const useTimeScale = Boolean(normalized.allValidTime) && timeSpanMs > 0;
+    const isMultiDay = useTimeScale && timeSpanMs > 24 * 3600 * 1000 + 60 * 1000;
 
     const xs = new Array(n);
     const ys = new Array(n);
@@ -983,10 +1015,6 @@ export function renderTelemetryChart(container, points, options = {}) {
       rawValues[0] = normalized[0].value;
       ys[0] = valueToY(rawValues[0]);
     } else {
-      const useTimeScale =
-        normalized[0].hasValidTime &&
-        normalized[n - 1].hasValidTime &&
-        timeSpanMs > 0;
       for (let i = 0; i < n; i += 1) {
         const rawX = useTimeScale
           ? plotX0 + ((normalized[i].tsMs - tMin) / timeSpanMs) * plotW
@@ -1014,6 +1042,7 @@ export function renderTelemetryChart(container, points, options = {}) {
     }
 
     // Build adaptively smoothed visual spline while keeping raw samples intact for HUD
+    const areaBaseY = yMin < 0 && yMax > 0 ? valueToY(0) : plotY1;
     let curvePath = '';
     let areaPath = '';
     let curveSegments = [];
@@ -1023,14 +1052,14 @@ export function renderTelemetryChart(container, points, options = {}) {
       const refY = ys[0];
       displayYs[0] = refY;
       curvePath = `M ${f2(plotX0)} ${f2(refY)} L ${f2(plotX1)} ${f2(refY)}`;
-      areaPath = `${curvePath} L ${f2(plotX1)} ${f2(plotY1)} L ${f2(plotX0)} ${f2(plotY1)} Z`;
+      areaPath = `${curvePath} L ${f2(plotX1)} ${f2(areaBaseY)} L ${f2(plotX0)} ${f2(areaBaseY)} Z`;
     } else if (n === 2) {
       displayYs[0] = ys[0];
       displayYs[1] = ys[1];
       const spline = buildMonotoneHermiteSpline(xs, ys);
       curvePath = spline.path;
       curveSegments = spline.segments;
-      areaPath = `${curvePath} L ${f2(xs[1])} ${f2(plotY1)} L ${f2(xs[0])} ${f2(plotY1)} Z`;
+      areaPath = `${curvePath} L ${f2(xs[1])} ${f2(areaBaseY)} L ${f2(xs[0])} ${f2(areaBaseY)} Z`;
     } else {
       const { knotXs, knotVals } = buildVisualSmoothSeries(xs, rawValues, {
         rawMin,
@@ -1043,7 +1072,7 @@ export function renderTelemetryChart(container, points, options = {}) {
       const spline = buildMonotoneHermiteSpline(knotXs, knotYs);
       curvePath = spline.path;
       curveSegments = spline.segments;
-      areaPath = `${curvePath} L ${f2(knotXs[knotXs.length - 1])} ${f2(plotY1)} L ${f2(knotXs[0])} ${f2(plotY1)} Z`;
+      areaPath = `${curvePath} L ${f2(knotXs[knotXs.length - 1])} ${f2(areaBaseY)} L ${f2(knotXs[0])} ${f2(areaBaseY)} Z`;
       for (let i = 0; i < n; i += 1) {
         displayYs[i] = evalHermiteY(curveSegments, xs[i], ys[i]);
       }
@@ -1091,10 +1120,9 @@ export function renderTelemetryChart(container, points, options = {}) {
         const ratio = xTickCount === 1 ? 0.5 : i / (xTickCount - 1);
         const gx = plotX0 + ratio * plotW;
         const sampleIdx = Math.round(ratio * (n - 1));
-        const tickTs =
-          timeSpanMs > 0
-            ? tMin + ratio * timeSpanMs
-            : normalized[sampleIdx].tsMs;
+        const tickTs = useTimeScale
+          ? tMin + ratio * timeSpanMs
+          : normalized[sampleIdx].tsMs;
         const tLabel = formatAxisTime(
           tickTs,
           isMultiDay,
@@ -1373,7 +1401,7 @@ export function renderTelemetryChart(container, points, options = {}) {
       }
 
       if (hudEl && hudTimeEl && hudLabelEl && hudValueEl) {
-        const formattedVal = formatValue(pt.value, pt);
+        const formattedVal = instance.formatValue(pt.value, pt);
         hudTimeEl.textContent =
           pt.hudTime || formatHudTimestamp(pt.tsMs, pt.ts);
         hudLabelEl.textContent = `${label}：`;
@@ -1404,7 +1432,7 @@ export function renderTelemetryChart(container, points, options = {}) {
             value: pt.value,
             raw: pt.raw,
             formattedTime: formatHudTimestamp(pt.tsMs, pt.ts),
-            formattedValue: formatValue(pt.value, pt),
+            formattedValue: instance.formatValue(pt.value, pt),
           },
           index: safeIdx,
           deltaFromStart,
@@ -1493,12 +1521,20 @@ export function renderTelemetryChart(container, points, options = {}) {
   if (typeof ResizeObserver === 'function') {
     const ro = new ResizeObserver(() => {
       if (instance.disposed) return;
+      if (!container.isConnected) {
+        ro.disconnect();
+        return;
+      }
       if (instance.resizeRaf) {
         cancelAnimationFrame(instance.resizeRaf);
       }
       instance.resizeRaf = requestAnimationFrame(() => {
         instance.resizeRaf = 0;
-        if (instance.disposed || !container.isConnected) return;
+        if (instance.disposed) return;
+        if (!container.isConnected) {
+          ro.disconnect();
+          return;
+        }
         const nextRect = container.getBoundingClientRect();
         const cs =
           typeof window !== 'undefined'
@@ -1722,13 +1758,27 @@ function formatCompactCount(value) {
 }
 
 /**
+ * Coerces an arbitrary input to a finite non-negative number (0 for NaN/Infinity/negative).
+ * @param {unknown} v
+ * @returns {number}
+ */
+function safeNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+/**
  * Computes clean "nice" axis maximum and ticks starting at 0.
  * @param {number} maxRaw
  * @param {number} targetTicks
  * @returns {{ max: number, ticks: number[] }}
  */
 function buildNiceAxis(maxRaw, targetTicks = 5) {
-  const safeMax = Math.max(1, Number(maxRaw) || 1);
+  const rawMax = Number(maxRaw);
+  if (!Number.isFinite(rawMax) || rawMax <= 0) {
+    return { max: 5, ticks: [0, 1, 2, 3, 4, 5] };
+  }
+  const safeMax = Math.max(1, rawMax);
   const rawStep = safeMax / Math.max(2, targetTicks);
   const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
   const norm = rawStep / mag;
@@ -1739,9 +1789,12 @@ function buildNiceAxis(maxRaw, targetTicks = 5) {
   else if (norm <= 5) stepMult = 5;
   else stepMult = 10;
   const step = stepMult * mag;
+  if (!Number.isFinite(step) || step <= 0) {
+    return { max: 5, ticks: [0, 1, 2, 3, 4, 5] };
+  }
   const max = Math.ceil((safeMax * 1.08) / step) * step;
   const ticks = [];
-  for (let v = 0; v <= max + step * 0.001; v += step) {
+  for (let v = 0; v <= max + step * 0.001 && ticks.length < 32; v += step) {
     ticks.push(Math.round(v));
   }
   return { max, ticks };
@@ -1771,7 +1824,11 @@ function buildTightAxis(
     integerOnly = false,
   } = {}
 ) {
-  const safeMax = Math.max(1, Number(maxRaw) || 1);
+  const rawMax = Number(maxRaw);
+  if (!Number.isFinite(rawMax) || rawMax <= 0) {
+    return { max: 5, step: 1, ticks: [0, 1, 2, 3, 4, 5] };
+  }
+  const safeMax = Math.max(1, rawMax);
   const effectiveHeadroom = Math.max(minHeadroomRatio, headroomRatio);
   const paddedMax = safeMax * (1 + effectiveHeadroom);
   const desiredIntervals = Math.max(3, targetTicks);
@@ -1861,7 +1918,7 @@ function formatDurationShort(sec) {
   return `${m}:${pad2(r)}`;
 }
 
-/** @type {WeakMap<HTMLElement, { ro: ResizeObserver | null }>} */
+/** @type {WeakMap<HTMLElement, { ro: ResizeObserver | null, rafId: number }>} */
 const benchmarkRegistry = new WeakMap();
 
 /**
@@ -1873,6 +1930,9 @@ export function clearLaunchBenchmarkChart(container) {
   const existing = benchmarkRegistry.get(container);
   if (existing?.ro) {
     existing.ro.disconnect();
+  }
+  if (existing?.rafId) {
+    cancelAnimationFrame(existing.rafId);
   }
   benchmarkRegistry.delete(container);
   delete container._benchHighlightBvid;
@@ -1901,12 +1961,17 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     return;
   }
 
-  const hoursLabel = `${Number(payload?.hours ?? 8)}h`;
+  const hoursVal = safeNum(payload?.hours ?? 8);
+  const hoursLabel = `${hoursVal > 0 ? hoursVal : 8}h`;
   const thresholds = payload?.thresholds || {};
-  const hitZoneMinPlay =
+  const rawHitPlay =
     thresholds.hit_zone_min_play != null ? Number(thresholds.hit_zone_min_play) : null;
-  const hitZoneMinOnline =
+  const hitZoneMinPlay =
+    rawHitPlay != null && Number.isFinite(rawHitPlay) && rawHitPlay >= 0 ? rawHitPlay : null;
+  const rawHitOnl =
     thresholds.hit_zone_min_online != null ? Number(thresholds.hit_zone_min_online) : null;
+  const hitZoneMinOnline =
+    rawHitOnl != null && Number.isFinite(rawHitOnl) && rawHitOnl >= 0 ? rawHitOnl : null;
   const onSelectVideo = typeof options.onSelectVideo === 'function' ? options.onSelectVideo : null;
 
   const tierColors = {
@@ -1915,6 +1980,10 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     mid: 'var(--sig-amber)',
     low: 'var(--text-muted)',
   };
+  const getTierColor = (tier, fallback = tierColors.low) =>
+    Object.prototype.hasOwnProperty.call(tierColors, tier) ? tierColors[tier] : fallback;
+  const getSafeTierClass = (tier) =>
+    Object.prototype.hasOwnProperty.call(tierColors, tier) ? tier : 'low';
 
   const draw = () => {
     const rect = container.getBoundingClientRect();
@@ -1927,10 +1996,10 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     let maxPlayRaw = 1000;
     let maxOnlRaw = 10;
     for (const p of allPoints) {
-      if (Number(p.checkpoint_play || 0) > maxPlayRaw) maxPlayRaw = Number(p.checkpoint_play);
-      if (Number(p.checkpoint_max_online || 0) > maxOnlRaw) {
-        maxOnlRaw = Number(p.checkpoint_max_online);
-      }
+      const cpPlay = safeNum(p.checkpoint_play);
+      const cpOnl = safeNum(p.checkpoint_max_online);
+      if (cpPlay > maxPlayRaw) maxPlayRaw = cpPlay;
+      if (cpOnl > maxOnlRaw) maxOnlRaw = cpOnl;
     }
 
     const xAxis = buildTightAxis(maxPlayRaw, {
@@ -1947,15 +2016,24 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       maxOvershootRatio: 1.17,
       integerOnly: true,
     });
-    const mapX = (v) => pad.l + (Math.max(0, Number(v || 0)) / xAxis.max) * cw;
-    const mapY = (v) => pad.t + ch - (Math.max(0, Number(v || 0)) / yAxis.max) * ch;
+    const mapX = (v) => pad.l + (safeNum(v) / xAxis.max) * cw;
+    const mapY = (v) => pad.t + ch - (safeNum(v) / yAxis.max) * ch;
 
-    const plotted = allPoints.map((p, idx) => ({
-      ...p,
-      _idx: idx,
-      _cx: mapX(p.checkpoint_play),
-      _cy: mapY(p.checkpoint_max_online),
-    }));
+    const plotted = allPoints.map((p, idx) => {
+      const cleanPlay = safeNum(p.checkpoint_play);
+      const cleanOnl = safeNum(p.checkpoint_max_online);
+      return {
+        ...p,
+        checkpoint_play: cleanPlay,
+        checkpoint_max_online: cleanOnl,
+        final_play: safeNum(p.final_play),
+        like_rate: safeNum(p.like_rate),
+        age_hours: safeNum(p.age_hours),
+        _idx: idx,
+        _cx: mapX(cleanPlay),
+        _cy: mapY(cleanOnl),
+      };
+    });
     const targetPlotted = plotted.find((p) => p.is_target) || null;
     const targetX = targetPlotted ? targetPlotted._cx : null;
     const targetY = targetPlotted ? targetPlotted._cy : null;
@@ -2036,45 +2114,52 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
           : zw > 135
             ? `爆款门槛 ≥${formatCompactCount(hitZoneMinPlay)} / ${hitZoneMinOnline}在线`
             : `爆款门槛`;
-      const zLblW = Math.min(zw - 12, estimateSvgTextWidth(zoneText, 10) + 12);
+      const zLblW = Math.max(0, Math.min(zw - 12, estimateSvgTextWidth(zoneText, 10) + 12));
       const zLblH = 17;
+      const showZoneBadge = zw >= 36 && zLblW >= 24;
 
-      const leftCandidate = {
-        x1: zx + 6,
-        y1: zy + 5,
-        x2: zx + 6 + zLblW,
-        y2: zy + 5 + zLblH,
-      };
-      const rightCandidate = {
-        x1: W - pad.r - 6 - zLblW,
-        y1: zy + 5,
-        x2: W - pad.r - 6,
-        y2: zy + 5 + zLblH,
-      };
-      const countDotHits = (box) =>
-        plotted.reduce(
-          (acc, p) =>
-            acc +
-            (p._cx + 10 > box.x1 && p._cx - 10 < box.x2 && p._cy + 10 > box.y1 && p._cy - 10 < box.y2
-              ? 1
-              : 0),
-          0
-        );
-      const pickedZoneBox =
-        zw > zLblW + 24 && countDotHits(leftCandidate) > countDotHits(rightCandidate)
-          ? rightCandidate
-          : leftCandidate;
-      zoneLabelBox = pickedZoneBox;
+      let zoneBadgeMarkup = '';
+      if (showZoneBadge) {
+        const leftCandidate = {
+          x1: zx + 6,
+          y1: zy + 5,
+          x2: zx + 6 + zLblW,
+          y2: zy + 5 + zLblH,
+        };
+        const rightCandidate = {
+          x1: W - pad.r - 6 - zLblW,
+          y1: zy + 5,
+          x2: W - pad.r - 6,
+          y2: zy + 5 + zLblH,
+        };
+        const countDotHits = (box) =>
+          plotted.reduce(
+            (acc, p) =>
+              acc +
+              (p._cx + 10 > box.x1 && p._cx - 10 < box.x2 && p._cy + 10 > box.y1 && p._cy - 10 < box.y2
+                ? 1
+                : 0),
+            0
+          );
+        const pickedZoneBox =
+          zw > zLblW + 24 && countDotHits(leftCandidate) > countDotHits(rightCandidate)
+            ? rightCandidate
+            : leftCandidate;
+        zoneLabelBox = pickedZoneBox;
+        zoneBadgeMarkup = `
+          <g class="bench-zone-badge" pointer-events="none">
+            <rect x="${f2(pickedZoneBox.x1)}" y="${f2(pickedZoneBox.y1)}" width="${f2(pickedZoneBox.x2 - pickedZoneBox.x1)}" height="${zLblH}"
+                  fill="var(--bg-surface)" fill-opacity="0.86" stroke="var(--sig-emerald)" stroke-opacity="0.28" stroke-width="0.8" />
+            <text x="${f2(pickedZoneBox.x1 + 6)}" y="${f2(pickedZoneBox.y1 + 12)}" text-anchor="start" class="bench-zone-text">${escapeText(zoneText)}</text>
+          </g>
+        `;
+      }
 
       zoneMarkup = `
         <rect x="${f2(zx)}" y="${f2(zy)}" width="${f2(zw)}" height="${f2(zh)}"
               fill="var(--sig-emerald)" fill-opacity="0.065"
               stroke="var(--sig-emerald)" stroke-opacity="0.38" stroke-width="1" stroke-dasharray="4 3" />
-        <g class="bench-zone-badge" pointer-events="none">
-          <rect x="${f2(pickedZoneBox.x1)}" y="${f2(pickedZoneBox.y1)}" width="${f2(pickedZoneBox.x2 - pickedZoneBox.x1)}" height="${zLblH}"
-                fill="var(--bg-surface)" fill-opacity="0.86" stroke="var(--sig-emerald)" stroke-opacity="0.28" stroke-width="0.8" />
-          <text x="${f2(pickedZoneBox.x1 + 6)}" y="${f2(pickedZoneBox.y1 + 12)}" text-anchor="start" class="bench-zone-text">${escapeText(zoneText)}</text>
-        </g>
+        ${zoneBadgeMarkup}
       `;
     }
 
@@ -2257,12 +2342,14 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
 
     // Points markup (low -> mid -> hit -> target reticle on top, crisp surface stroke for cluster separation)
     const drawOrder = { low: 0, mid: 1, hit: 2, target: 3 };
-    const sortedPlotted = [...plotted].sort(
-      (a, b) => (drawOrder[a.is_target ? 'target' : a.tier] ?? 0) - (drawOrder[b.is_target ? 'target' : b.tier] ?? 0)
-    );
+    const getDrawOrder = (p) => {
+      const k = p.is_target ? 'target' : p.tier;
+      return Object.prototype.hasOwnProperty.call(drawOrder, k) ? drawOrder[k] : 0;
+    };
+    const sortedPlotted = [...plotted].sort((a, b) => getDrawOrder(a) - getDrawOrder(b));
     let dotsMarkup = '';
     for (const p of sortedPlotted) {
-      const col = tierColors[p.tier] || tierColors.low;
+      const col = getTierColor(p.tier);
       const r = p.is_target ? 6.5 : p.tier === 'hit' ? 5.3 : 4.4;
       if (p.is_target) {
         const cx = p._cx;
@@ -2290,7 +2377,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
 
     container.innerHTML = `
       <div class="bench-canvas-wrap">
-        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="同龄起量位置对标散点图">
+        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="同龄起量位置对标散点图">
           <g class="bench-grid-layer">${gridMarkup}</g>
           <g class="bench-zone-layer">${zoneMarkup}</g>
           <g class="bench-crosshair-layer" style="display:none">
@@ -2343,7 +2430,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       guideY.setAttribute('x2', f2(pt._cx));
       focusRing.setAttribute('cx', f2(pt._cx));
       focusRing.setAttribute('cy', f2(pt._cy));
-      focusRing.setAttribute('stroke', tierColors[pt.tier] || 'var(--sig-cyan)');
+      focusRing.setAttribute('stroke', getTierColor(pt.tier, 'var(--sig-cyan)'));
     };
 
     const showHud = (pt, { fromRail = false } = {}) => {
@@ -2357,20 +2444,23 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
         mid: '中热档',
         low: '平淡档',
       };
+      const tierLabel = Object.prototype.hasOwnProperty.call(tierLabelMap, pt.tier)
+        ? tierLabelMap[pt.tier]
+        : '';
       const cpLabel = pt.reached_checkpoint ? `${hoursLabel}` : `${pt.checkpoint_actual_hours}h`;
       const finalLabel = pt.play_count_7d != null && pt.age_hours >= 168 ? '7日播放' : '累计播放';
 
       hud.innerHTML = `
         <div class="bench-hud-head">
-          <span class="bench-hud-badge is-${escapeText(pt.tier)} mono">${escapeText(tierLabelMap[pt.tier] || '')}</span>
+          <span class="bench-hud-badge is-${escapeText(getSafeTierClass(pt.tier))} mono">${escapeText(tierLabel)}</span>
           <span class="bench-hud-meta mono">${escapeText(formatPubdateShort(pt.pubdate))} · ${escapeText(formatDurationShort(pt.duration))}</span>
         </div>
         <div class="bench-hud-title">${escapeText(pt.title)}</div>
         <div class="bench-hud-grid mono">
-          <span>${escapeText(cpLabel)} 播放</span><strong>${Number(pt.checkpoint_play || 0).toLocaleString('zh-CN')}</strong>
-          <span>${escapeText(cpLabel)} 最高在线</span><strong>${Number(pt.checkpoint_max_online || 0).toLocaleString('zh-CN')}</strong>
-          <span>${escapeText(finalLabel)}</span><strong>${Number(pt.final_play || 0).toLocaleString('zh-CN')}</strong>
-          <span>点赞率</span><strong>${Number(pt.like_rate || 0).toFixed(1)}%</strong>
+          <span>${escapeText(cpLabel)} 播放</span><strong>${safeNum(pt.checkpoint_play).toLocaleString('zh-CN')}</strong>
+          <span>${escapeText(cpLabel)} 最高在线</span><strong>${safeNum(pt.checkpoint_max_online).toLocaleString('zh-CN')}</strong>
+          <span>${escapeText(finalLabel)}</span><strong>${safeNum(pt.final_play).toLocaleString('zh-CN')}</strong>
+          <span>点赞率</span><strong>${safeNum(pt.like_rate).toFixed(1)}%</strong>
         </div>
         ${!pt.is_target && onSelectVideo ? '<div class="bench-hud-hint mono">点击切换到该视频趋势 ↗</div>' : ''}
       `;
@@ -2431,15 +2521,31 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
 
   if (typeof ResizeObserver === 'function') {
     let lastW = Math.round(container.getBoundingClientRect().width || 0);
+    const regEntry = { ro: null, rafId: 0 };
     const ro = new ResizeObserver(() => {
-      const nextW = Math.round(container.getBoundingClientRect().width || 0);
-      if (nextW > 0 && Math.abs(nextW - lastW) >= 8) {
-        lastW = nextW;
-        draw();
+      if (!container.isConnected) {
+        ro.disconnect();
+        return;
       }
+      if (regEntry.rafId) {
+        cancelAnimationFrame(regEntry.rafId);
+      }
+      regEntry.rafId = requestAnimationFrame(() => {
+        regEntry.rafId = 0;
+        if (!container.isConnected) {
+          ro.disconnect();
+          return;
+        }
+        const nextW = Math.round(container.getBoundingClientRect().width || 0);
+        if (nextW > 0 && Math.abs(nextW - lastW) >= 2) {
+          lastW = nextW;
+          draw();
+        }
+      });
     });
     ro.observe(container);
-    benchmarkRegistry.set(container, { ro });
+    regEntry.ro = ro;
+    benchmarkRegistry.set(container, regEntry);
   }
 }
 
@@ -2494,10 +2600,10 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
   if (!container) return;
   clearLaunchBenchmarkChart(container);
 
-  const checkpoints =
-    Array.isArray(payload?.checkpoints) && payload.checkpoints.length > 0
-      ? payload.checkpoints.map((h) => Number(h))
-      : [6, 12, 24, 48, 72];
+  const rawCheckpoints = Array.isArray(payload?.checkpoints)
+    ? payload.checkpoints.map((h) => Number(h)).filter((h) => Number.isFinite(h) && h > 0)
+    : [];
+  const checkpoints = rawCheckpoints.length > 0 ? rawCheckpoints : [6, 12, 24, 48, 72];
   const peerSeries = Array.isArray(payload?.peer_series) ? payload.peer_series : [];
   const targetPts = Array.isArray(payload?.target_points) ? payload.target_points : [];
   const targetLive = payload?.target_live_point || null;
@@ -2517,6 +2623,12 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
     mid: 'var(--sig-amber)',
     low: 'var(--text-muted)',
   };
+  const getTierColor = (tier, fallback = tierColors.low) =>
+    Object.prototype.hasOwnProperty.call(tierColors, tier) ? tierColors[tier] : fallback;
+  const getSafeTierClass = (tier) =>
+    Object.prototype.hasOwnProperty.call(tierColors, tier) ? tier : 'low';
+  const getMedianAt = (hKey) =>
+    Object.prototype.hasOwnProperty.call(medians, hKey) ? medians[hKey] : null;
 
   const draw = () => {
     const rect = container.getBoundingClientRect();
@@ -2529,14 +2641,17 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
     let maxPlayRaw = 1000;
     for (const peer of peerSeries) {
       for (const pt of peer.points || []) {
-        if (Number(pt.play || 0) > maxPlayRaw) maxPlayRaw = Number(pt.play);
+        const pv = safeNum(pt.play);
+        if (pv > maxPlayRaw) maxPlayRaw = pv;
       }
     }
     for (const pt of targetPts) {
-      if (Number(pt.play || 0) > maxPlayRaw) maxPlayRaw = Number(pt.play);
+      const pv = safeNum(pt.play);
+      if (pv > maxPlayRaw) maxPlayRaw = pv;
     }
-    if (targetLive && Number(targetLive.play || 0) > maxPlayRaw) {
-      maxPlayRaw = Number(targetLive.play);
+    if (targetLive) {
+      const lv = safeNum(targetLive.play);
+      if (lv > maxPlayRaw) maxPlayRaw = lv;
     }
 
     const yAxis = buildTightAxis(maxPlayRaw, {
@@ -2549,10 +2664,10 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
     const nCols = checkpoints.length;
     const colW = cw / nCols;
     const colCenterX = (idx) => pad.l + (idx + 0.5) * colW;
-    const mapY = (v) => pad.t + ch - (Math.max(0, Number(v || 0)) / yAxis.max) * ch;
+    const mapY = (v) => pad.t + ch - (safeNum(v) / yAxis.max) * ch;
 
     const mapHourToX = (h) => {
-      const val = Number(h || 0);
+      const val = safeNum(h);
       const exactIdx = checkpoints.indexOf(val);
       if (exactIdx >= 0) return colCenterX(exactIdx);
       if (val < checkpoints[0]) {
@@ -2584,8 +2699,8 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       gridMarkup += `<line x1="${f2(cx)}" y1="${pad.t}" x2="${f2(cx)}" y2="${H - pad.b}" stroke="var(--line-grid)" stroke-width="1" stroke-opacity="0.75" />`;
       gridMarkup += `<text x="${f2(cx)}" y="${H - pad.b + 16}" text-anchor="middle" class="bench-axis-text" style="font-weight:600;fill:var(--text-secondary)">${h}h</text>`;
 
-      const med = medians[String(h)];
-      if (med != null && Number.isFinite(Number(med))) {
+      const med = getMedianAt(String(h));
+      if (med != null && Number.isFinite(Number(med)) && Number(med) >= 0) {
         const my = mapY(med);
         const halfW = Math.min(26, maxSpread + 4);
         medianMarkup += `
@@ -2606,27 +2721,30 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       for (const pt of peer.points || []) {
         const h = Number(pt.hour);
         if (!byCol.has(h)) continue;
+        const cleanPlay = safeNum(pt.play);
         byCol.get(h).push({
           is_target: false,
           bvid: peer.bvid,
           title: peer.title,
           pubdate: peer.pubdate,
           duration: peer.duration,
-          age_hours: peer.age_hours,
-          final_play: peer.final_play,
+          age_hours: safeNum(peer.age_hours),
+          final_play: safeNum(peer.final_play),
           play_count_7d: peer.play_count_7d,
-          like_rate: peer.like_rate,
+          like_rate: safeNum(peer.like_rate),
           tier: peer.tier,
           hour: h,
-          play: Number(pt.play || 0),
-          online: pt.online != null ? Number(pt.online) : null,
+          play: cleanPlay,
+          online: pt.online != null && Number.isFinite(Number(pt.online)) ? safeNum(pt.online) : null,
           _cx: mapHourToX(h),
-          _cy: mapY(pt.play),
+          _cy: mapY(cleanPlay),
         });
       }
     }
 
     const tierOrder = { low: 0, mid: 1, hit: 2 };
+    const getTierOrder = (tier) =>
+      Object.prototype.hasOwnProperty.call(tierOrder, tier) ? tierOrder[tier] : 0;
     let peerDotsMarkup = '';
     const dotGap = 9.5;
 
@@ -2662,14 +2780,14 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
       }
 
       // Draw low -> mid -> hit so hits sit cleanly on top
-      placed.sort((a, b) => (tierOrder[a.tier] ?? 0) - (tierOrder[b.tier] ?? 0));
+      placed.sort((a, b) => getTierOrder(a.tier) - getTierOrder(b.tier));
       for (const d of placed) {
         allDots.push(d);
+        const col = getTierColor(d.tier);
         if (!peerByBvid.has(d.bvid)) {
-          peerByBvid.set(d.bvid, { pts: [], col: tierColors[d.tier] || tierColors.low });
+          peerByBvid.set(d.bvid, { pts: [], col });
         }
         peerByBvid.get(d.bvid).pts.push(d);
-        const col = tierColors[d.tier] || tierColors.low;
         const r = d.tier === 'hit' ? 4.6 : d.tier === 'mid' ? 4.0 : 3.5;
         const op = d.tier === 'hit' ? '0.9' : d.tier === 'mid' ? '0.84' : '0.6';
         peerDotsMarkup += `<circle class="bench-scatter-pt" cx="${f2(d._cx)}" cy="${f2(d._cy)}" r="${r}" fill="${col}" fill-opacity="${op}" stroke="var(--bg-surface)" stroke-width="0.9" />`;
@@ -2684,6 +2802,8 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
     let targetMarkup = '';
     const plottedTarget = [];
     for (const pt of targetPts) {
+      const cleanPlay = safeNum(pt.play);
+      const cleanHour = safeNum(pt.hour);
       const dot = {
         is_target: true,
         is_live: false,
@@ -2691,22 +2811,24 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
         title: payload.target_title || payload.bvid,
         pubdate: payload.target_pubdate,
         duration: payload.target_duration,
-        age_hours: payload.target_age_hours,
-        final_play: payload.target_final_play,
+        age_hours: safeNum(payload.target_age_hours),
+        final_play: safeNum(payload.target_final_play),
         play_count_7d: null,
-        like_rate: payload.target_like_rate,
+        like_rate: safeNum(payload.target_like_rate),
         tier: 'target',
-        hour: Number(pt.hour),
-        play: Number(pt.play || 0),
-        online: pt.online != null ? Number(pt.online) : null,
-        _cx: mapHourToX(pt.hour),
-        _cy: mapY(pt.play),
+        hour: cleanHour,
+        play: cleanPlay,
+        online: pt.online != null && Number.isFinite(Number(pt.online)) ? safeNum(pt.online) : null,
+        _cx: mapHourToX(cleanHour),
+        _cy: mapY(cleanPlay),
       };
       plottedTarget.push(dot);
       allDots.push(dot);
     }
     let liveDot = null;
     if (targetLive) {
+      const cleanPlay = safeNum(targetLive.play);
+      const cleanHour = safeNum(targetLive.hour);
       liveDot = {
         is_target: true,
         is_live: true,
@@ -2714,16 +2836,19 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
         title: payload.target_title || payload.bvid,
         pubdate: payload.target_pubdate,
         duration: payload.target_duration,
-        age_hours: payload.target_age_hours,
-        final_play: payload.target_final_play,
+        age_hours: safeNum(payload.target_age_hours),
+        final_play: safeNum(payload.target_final_play),
         play_count_7d: null,
-        like_rate: payload.target_like_rate,
+        like_rate: safeNum(payload.target_like_rate),
         tier: 'target',
-        hour: Number(targetLive.hour),
-        play: Number(targetLive.play || 0),
-        online: targetLive.online != null ? Number(targetLive.online) : null,
-        _cx: mapHourToX(targetLive.hour),
-        _cy: mapY(targetLive.play),
+        hour: cleanHour,
+        play: cleanPlay,
+        online:
+          targetLive.online != null && Number.isFinite(Number(targetLive.online))
+            ? safeNum(targetLive.online)
+            : null,
+        _cx: mapHourToX(cleanHour),
+        _cy: mapY(cleanPlay),
       };
       allDots.push(liveDot);
     }
@@ -2771,7 +2896,7 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
 
     container.innerHTML = `
       <div class="bench-canvas-wrap">
-        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="发布后 6/12/24/48/72 小时播放量散点图">
+        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="发布后 6/12/24/48/72 小时播放量散点图">
           <g class="bench-grid-layer">${gridMarkup}</g>
           <g class="bench-median-layer">${medianMarkup}</g>
           <g class="bench-dots-layer">${peerDotsMarkup}</g>
@@ -2814,7 +2939,7 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
 
     const showDot = (dot) => {
       activeDot = dot;
-      const col = tierColors[dot.tier] || tierColors.low;
+      const col = getTierColor(dot.tier);
 
       if (!dot.is_target && peerByBvid.has(dot.bvid)) {
         const entry = peerByBvid.get(dot.bvid);
@@ -2848,26 +2973,29 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
         mid: '中热档',
         low: '平淡档',
       };
+      const tierLabel = Object.prototype.hasOwnProperty.call(tierLabelMap, dot.tier)
+        ? tierLabelMap[dot.tier]
+        : '';
       const finalLabel = dot.play_count_7d != null && dot.age_hours >= 168 ? '7日播放' : '累计总播';
-      const medAtH = medians[String(dot.hour)];
+      const medAtH = getMedianAt(String(dot.hour));
       let diffHtml = '';
-      if (medAtH != null && medAtH > 0) {
-        const pct = Math.round(((dot.play - medAtH) / medAtH) * 100);
+      if (medAtH != null && Number.isFinite(Number(medAtH)) && Number(medAtH) > 0) {
+        const pct = Math.round(((dot.play - Number(medAtH)) / Number(medAtH)) * 100);
         diffHtml = `<span>较同节点中位</span><strong>${pct >= 0 ? '+' : ''}${pct}%</strong>`;
       }
 
       hud.innerHTML = `
         <div class="bench-hud-head">
-          <span class="bench-hud-badge is-${escapeText(dot.tier)} mono">${escapeText(tierLabelMap[dot.tier] || '')}</span>
+          <span class="bench-hud-badge is-${escapeText(getSafeTierClass(dot.tier))} mono">${escapeText(tierLabel)}</span>
           <span class="bench-hud-meta mono">${escapeText(formatPubdateShort(dot.pubdate))} · ${escapeText(formatDurationShort(dot.duration))}</span>
         </div>
         <div class="bench-hud-title">${escapeText(dot.title)}</div>
         <div class="bench-hud-grid mono">
-          <span>${dot.hour}h 播放量</span><strong>${Number(dot.play || 0).toLocaleString('zh-CN')}</strong>
+          <span>${dot.hour}h 播放量</span><strong>${safeNum(dot.play).toLocaleString('zh-CN')}</strong>
           ${diffHtml}
-          ${dot.online != null ? `<span>当时在看</span><strong>${Number(dot.online).toLocaleString('zh-CN')} 人</strong>` : ''}
-          <span>${escapeText(finalLabel)}</span><strong>${Number(dot.final_play || 0).toLocaleString('zh-CN')}</strong>
-          <span>点赞率</span><strong>${Number(dot.like_rate || 0).toFixed(1)}%</strong>
+          ${dot.online != null ? `<span>当时在看</span><strong>${safeNum(dot.online).toLocaleString('zh-CN')} 人</strong>` : ''}
+          <span>${escapeText(finalLabel)}</span><strong>${safeNum(dot.final_play).toLocaleString('zh-CN')}</strong>
+          <span>点赞率</span><strong>${safeNum(dot.like_rate).toFixed(1)}%</strong>
         </div>
         ${!dot.is_target && onSelectVideo ? '<div class="bench-hud-hint mono">点击切换到该视频趋势 ↗</div>' : ''}
       `;
@@ -2918,14 +3046,30 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
 
   if (typeof ResizeObserver === 'function') {
     let lastW = Math.round(container.getBoundingClientRect().width || 0);
+    const regEntry = { ro: null, rafId: 0 };
     const ro = new ResizeObserver(() => {
-      const nextW = Math.round(container.getBoundingClientRect().width || 0);
-      if (nextW > 0 && Math.abs(nextW - lastW) >= 8) {
-        lastW = nextW;
-        draw();
+      if (!container.isConnected) {
+        ro.disconnect();
+        return;
       }
+      if (regEntry.rafId) {
+        cancelAnimationFrame(regEntry.rafId);
+      }
+      regEntry.rafId = requestAnimationFrame(() => {
+        regEntry.rafId = 0;
+        if (!container.isConnected) {
+          ro.disconnect();
+          return;
+        }
+        const nextW = Math.round(container.getBoundingClientRect().width || 0);
+        if (nextW > 0 && Math.abs(nextW - lastW) >= 2) {
+          lastW = nextW;
+          draw();
+        }
+      });
     });
     ro.observe(container);
-    benchmarkRegistry.set(container, { ro });
+    regEntry.ro = ro;
+    benchmarkRegistry.set(container, regEntry);
   }
 }

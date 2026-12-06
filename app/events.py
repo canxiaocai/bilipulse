@@ -26,18 +26,22 @@ class LiveEventBus:
         kind: str,
         *,
         uid: Optional[str] = None,
+        admin_only: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
         """Increment revision and broadcast an update event to active SSE subscribers."""
         self._revision += 1
-        event: dict[str, Any] = {
-            "rev": self._revision,
-            "kind": kind,
-            "uid": (uid or "").strip(),
-            "ts": datetime.now(timezone.utc).astimezone().isoformat(),
-        }
-        if extra:
-            event.update(extra)
+        event: dict[str, Any] = dict(extra) if extra else {}
+        event.update(
+            {
+                "rev": self._revision,
+                "kind": kind,
+                "uid": (uid or "").strip(),
+                "ts": datetime.now(timezone.utc).astimezone().isoformat(),
+            }
+        )
+        if admin_only:
+            event["_admin_only"] = True
 
         if self._closed or not self._subscribers:
             return event

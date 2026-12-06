@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/earnings", tags=["earnings"])
 
-_ON_DEMAND_TAG_SYNC_CAP = 30
+_ON_DEMAND_TAG_SYNC_CAP = 200
 
 
 async def _sync_period_videos_and_tags(
@@ -71,21 +71,23 @@ async def _sync_period_videos_and_tags(
             async with sem:
                 try:
                     stat = await client.get_video_stat_with_tags(bvid)
-                    stat_updates.append(
-                        {
-                            "bvid": bvid,
-                            "play_count": max(
-                                int(video.get("play_count") or 0),
-                                int(stat.get("play_count") or 0),
-                            ),
-                            "like_count": max(0, int(stat.get("like_count") or 0)),
-                            "coin_count": max(0, int(stat.get("coin_count") or 0)),
-                            "reply_count": max(0, int(stat.get("reply_count") or 0)),
-                            "tid": max(0, int(stat.get("tid") or 0)),
-                            "tid_v2": max(0, int(stat.get("tid_v2") or 0)),
-                            "tags": stat.get("tags") if isinstance(stat.get("tags"), list) else [],
-                        }
-                    )
+                    update_row: dict[str, Any] = {
+                        "bvid": bvid,
+                        "play_count": max(
+                            int(video.get("play_count") or 0),
+                            int(stat.get("play_count") or 0),
+                        ),
+                        "like_count": max(0, int(stat.get("like_count") or 0)),
+                        "coin_count": max(0, int(stat.get("coin_count") or 0)),
+                        "reply_count": max(0, int(stat.get("reply_count") or 0)),
+                        "tid": max(0, int(stat.get("tid") or 0)),
+                        "tid_v2": max(0, int(stat.get("tid_v2") or 0)),
+                    }
+                    if isinstance(stat.get("tags"), list) and stat.get("tags_ok", True):
+                        update_row["tags"] = stat["tags"]
+                    else:
+                        errors.append(f"{bvid}: 标签同步失败，已保留原有标签")
+                    stat_updates.append(update_row)
                     synced_count += 1
                     await asyncio.sleep(delay_sec)
                 except Exception as exc:
@@ -99,7 +101,7 @@ async def _sync_period_videos_and_tags(
             await asyncio.to_thread(db.update_video_stats_batch, stat_updates)
             event_bus = getattr(request.app.state, "event_bus", None)
             if event_bus is not None:
-                event_bus.publish("earnings_synced", uid=uid)
+                event_bus.publish("earnings_synced", uid=uid, admin_only=True)
 
     return {"synced_count": synced_count, "errors": errors}
 
@@ -166,11 +168,16 @@ async def get_personal_earnings(
     payload["sync_info"] = sync_info
 
     if now_ts > campaign.end_ts:
-        frozen_at = await asyncio.to_thread(
-            db.save_earnings_frozen_snapshot, target_uid, campaign.id, payload
+        can_freeze = (
+            not sync_info["errors"]
+            and int(payload["summary"].get("tags_unsynced_count") or 0) == 0
         )
-        payload["period"]["frozen"] = True
-        payload["period"]["frozen_at"] = frozen_at
+        if can_freeze:
+            frozen_at = await asyncio.to_thread(
+                db.save_earnings_frozen_snapshot, target_uid, campaign.id, payload
+            )
+            payload["period"]["frozen"] = True
+            payload["period"]["frozen_at"] = frozen_at
 
     return payload
 
@@ -218,10 +225,23 @@ async def refresh_personal_earnings(
     payload["sync_info"] = sync_info
 
     if now_ts > campaign.end_ts:
-        frozen_at = await asyncio.to_thread(
-            db.save_earnings_frozen_snapshot, target_uid, campaign.id, payload
+        can_freeze = (
+            not sync_info["errors"]
+            and int(payload["summary"].get("tags_unsynced_count") or 0) == 0
         )
-        payload["period"]["frozen"] = True
-        payload["period"]["frozen_at"] = frozen_at
+        if can_freeze:
+            def _save_frozen() -> str:
+                try:
+                    return db.save_earnings_frozen_snapshot(
+                        target_uid, campaign.id, payload, overwrite=force
+                    )
+                except TypeError:
+                    return db.save_earnings_frozen_snapshot(
+                        target_uid, campaign.id, payload
+                    )
+
+            frozen_at = await asyncio.to_thread(_save_frozen)
+            payload["period"]["frozen"] = True
+            payload["period"]["frozen_at"] = frozen_at
 
     return payload

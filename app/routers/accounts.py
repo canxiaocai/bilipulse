@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 import threading
 import time
 from typing import Any, Optional
@@ -18,36 +19,63 @@ from app.models import (
 
 router = APIRouter(prefix="/api", tags=["accounts"])
 ACCOUNTS_CACHE_TTL_SEC = 15.0
+_ACCOUNTS_CACHE_INIT_LOCK = threading.Lock()
 
 
 def _get_accounts_cache(request: Request) -> tuple[dict[str, Any], threading.Lock]:
     cache = getattr(request.app.state, "accounts_list_cache", None)
     lock = getattr(request.app.state, "accounts_list_cache_lock", None)
-    if cache is None or lock is None:
-        cache = {}
-        lock = threading.Lock()
-        request.app.state.accounts_list_cache = cache
-        request.app.state.accounts_list_cache_lock = lock
-    return cache, lock
+    if cache is not None and lock is not None:
+        return cache, lock
+    with _ACCOUNTS_CACHE_INIT_LOCK:
+        cache = getattr(request.app.state, "accounts_list_cache", None)
+        lock = getattr(request.app.state, "accounts_list_cache_lock", None)
+        if cache is None or lock is None:
+            cache = {}
+            lock = threading.Lock()
+            request.app.state.accounts_list_cache = cache
+            request.app.state.accounts_list_cache_lock = lock
+        return cache, lock
+
+
+def _normalize_weak_etag(tag: str) -> str:
+    t = tag.strip()
+    if t.startswith("W/") or t.startswith("w/"):
+        return t[2:].strip()
+    return t
 
 
 def _etag_matches(request: Request, etag: str) -> bool:
-    inm = request.headers.get("if-none-match", "")
+    inm = request.headers.get("if-none-match", "").strip()
     if not inm:
         return False
-    return inm.strip() == etag or etag in [part.strip() for part in inm.split(",")]
+    if inm == "*":
+        return True
+    target = _normalize_weak_etag(etag)
+    for part in inm.split(","):
+        cand = part.strip()
+        if cand == "*" or _normalize_weak_etag(cand) == target:
+            return True
+    return False
 
 
 def _build_accounts_response(
-    request: Request, json_bytes: bytes, etag: str
+    request: Request,
+    json_bytes: bytes,
+    etag: str,
+    *,
+    revision: Optional[int] = None,
 ) -> Response:
     headers = {
         "Cache-Control": "no-store",
         "ETag": etag,
     }
-    event_bus = getattr(request.app.state, "event_bus", None)
-    if event_bus is not None:
-        headers["X-Data-Revision"] = str(event_bus.revision)
+    if revision is not None:
+        headers["X-Data-Revision"] = str(revision)
+    else:
+        event_bus = getattr(request.app.state, "event_bus", None)
+        if event_bus is not None:
+            headers["X-Data-Revision"] = str(event_bus.revision)
     if _etag_matches(request, etag):
         return Response(status_code=304, headers=headers)
     return Response(content=json_bytes, media_type="application/json", headers=headers)
@@ -55,8 +83,8 @@ def _build_accounts_response(
 
 def _validate_uid(raw_uid: str) -> str:
     clean_uid = raw_uid.strip()
-    if not clean_uid or not clean_uid.isdigit():
-        raise HTTPException(status_code=400, detail="UID 必须是纯数字")
+    if not clean_uid or not clean_uid.isascii() or not clean_uid.isdigit() or int(clean_uid) <= 0:
+        raise HTTPException(status_code=400, detail="UID 必须是正整数")
     return clean_uid
 
 
@@ -77,6 +105,8 @@ def _emit_accounts_event(
 async def list_accounts(request: Request) -> Response:
     db = request.app.state.db
     crawl_service = request.app.state.crawl_service
+    event_bus = getattr(request.app.state, "event_bus", None)
+    rev_before = event_bus.revision if event_bus is not None else None
     crawling_uid = crawl_service.crawling_uid or ""
     acc_ver = (
         db.get_accounts_version()
@@ -92,7 +122,9 @@ async def list_accounts(request: Request) -> Response:
         if cached is not None:
             cached_stamp, cached_at, cached_bytes, cached_etag = cached
             if cached_stamp == stamp and (now_mono - cached_at) < ACCOUNTS_CACHE_TTL_SEC:
-                return _build_accounts_response(request, cached_bytes, cached_etag)
+                return _build_accounts_response(
+                    request, cached_bytes, cached_etag, revision=rev_before
+                )
 
     def _load() -> tuple[str, list[dict[str, Any]]]:
         with db.read_session():
@@ -115,7 +147,7 @@ async def list_accounts(request: Request) -> Response:
     if (end_ver, crawl_service.crawling_uid or "") == stamp:
         with cache_lock:
             cache["entry"] = (stamp, time.monotonic(), json_bytes, etag)
-    return _build_accounts_response(request, json_bytes, etag)
+    return _build_accounts_response(request, json_bytes, etag, revision=rev_before)
 
 
 def _schedule_account_bootstrap(
@@ -149,14 +181,17 @@ async def create_account(request: Request, response: Response, body: AccountCrea
     if await asyncio.to_thread(db.get_account, clean_uid) is not None:
         raise HTTPException(status_code=409, detail="该账号已在监控列表中")
 
-    account = await asyncio.to_thread(
-        lambda: db.create_account(
-            uid=clean_uid,
-            cookie=body.cookie,
-            enabled=body.enabled,
-            set_active=body.set_active,
+    try:
+        account = await asyncio.to_thread(
+            lambda: db.create_account(
+                uid=clean_uid,
+                cookie=body.cookie,
+                enabled=body.enabled,
+                set_active=body.set_active,
+            )
         )
-    )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="该账号已在监控列表中")
     scheduler_mgr.reschedule()
     _schedule_account_bootstrap(
         request,

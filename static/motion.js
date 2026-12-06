@@ -243,6 +243,10 @@ export function staggerEnter(container, selector = '[data-stagger]', options = {
         el.style.setProperty('--stagger-i', String(cappedIndex));
       }
 
+      if (el._staggerRafId) {
+        cancelAnimationFrame(el._staggerRafId);
+        el._staggerRafId = 0;
+      }
       if (el._staggerTimer) {
         clearTimeout(el._staggerTimer);
         el._staggerTimer = 0;
@@ -278,6 +282,10 @@ export function staggerEnter(container, selector = '[data-stagger]', options = {
       const cappedIndex = Math.min(i, 16);
 
       const cleanup = () => {
+        if (el._staggerRafId) {
+          cancelAnimationFrame(el._staggerRafId);
+          el._staggerRafId = 0;
+        }
         if (el._staggerTimer) {
           clearTimeout(el._staggerTimer);
           el._staggerTimer = 0;
@@ -307,7 +315,8 @@ export function staggerEnter(container, selector = '[data-stagger]', options = {
       el.classList.add('is-entering');
 
       // If no CSS animation runs on this element, clean up promptly; also keep hard timeout safety
-      requestAnimationFrame(() => {
+      el._staggerRafId = requestAnimationFrame(() => {
+        el._staggerRafId = 0;
         if (
           el.classList.contains('is-entering') &&
           typeof el.getAnimations === 'function' &&

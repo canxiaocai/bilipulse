@@ -257,7 +257,22 @@ def compute_campaign_earnings(
     matched_videos: list[dict[str, Any]] = []
     target_tags = campaign.match_tags
 
+    deduped_videos: list[dict[str, Any]] = []
+    seen_bvids: dict[str, int] = {}
     for raw in videos:
+        bvid_key = str(raw.get("bvid") or "").strip()
+        if bvid_key:
+            if bvid_key in seen_bvids:
+                prev_idx = seen_bvids[bvid_key]
+                prev_play = max(0, int(deduped_videos[prev_idx].get("play_count") or 0))
+                cur_play = max(0, int(raw.get("play_count") or 0))
+                if cur_play >= prev_play:
+                    deduped_videos[prev_idx] = raw
+                continue
+            seen_bvids[bvid_key] = len(deduped_videos)
+        deduped_videos.append(raw)
+
+    for raw in deduped_videos:
         pubdate = int(raw.get("pubdate") or 0)
         if pubdate <= 0 or pubdate < campaign.start_ts or pubdate > campaign.end_ts:
             continue
@@ -361,7 +376,7 @@ def compute_campaign_earnings(
     videos_needed = max(0, campaign.min_qualified_videos - qualified_count)
     if videos_needed > 0:
         blockers.append(f"还差 {videos_needed} 条有效稿件（需 ≥{campaign.min_video_play:,} 播放）")
-    if not meets_min_avg_likes:
+    if not meets_min_avg_likes and campaign.tiers:
         need_likes = max(0.0, round(campaign.tiers[0].min_avg_likes - avg_top10_likes, 1))
         blockers.append(f"TOP10 均赞需达 {campaign.tiers[0].min_avg_likes:,}（当前差 {need_likes:g}）")
     elif total_play > unlocked_play_cap and next_likes_target is not None:
@@ -381,8 +396,31 @@ def compute_campaign_earnings(
         reverse=True,
     )
 
+    # Exact largest-remainder (Hamilton) allocation in integer cents so sum(allocated) == estimated_payout
+    allocated_by_idx: dict[int, float] = {}
+    if total_play > 0 and estimated_payout > 0:
+        total_cents = int(round(estimated_payout * 100))
+        exact_shares: list[tuple[int, int, float]] = []
+        floor_sum = 0
+        for idx, item in enumerate(sorted_matched):
+            play_val = max(0, int(item.get("play_count") or 0))
+            if play_val < campaign.min_video_play:
+                continue
+            exact_cents = (total_cents * play_val) / total_play
+            floored = int(exact_cents)
+            rem = exact_cents - floored
+            exact_shares.append((idx, floored, rem))
+            floor_sum += floored
+        leftover = total_cents - floor_sum
+        if leftover > 0:
+            for idx, floored, _ in sorted(exact_shares, key=lambda x: (-x[2], x[0]))[:leftover]:
+                allocated_by_idx[idx] = round((floored + 1) / 100.0, 2)
+        for idx, floored, _ in exact_shares:
+            if idx not in allocated_by_idx:
+                allocated_by_idx[idx] = round(floored / 100.0, 2)
+
     video_rows: list[dict[str, Any]] = []
-    for item in sorted_matched:
+    for idx, item in enumerate(sorted_matched):
         bvid = str(item.get("bvid") or "")
         play_val = max(0, int(item.get("play_count") or 0))
         like_val = max(0, int(item.get("like_count") or 0))
@@ -393,11 +431,7 @@ def compute_campaign_earnings(
         v_engagement = (
             round(((like_val + reply_val) / play_val) * 100.0, 2) if play_val > 0 else 0.0
         )
-        allocated_est = (
-            round(estimated_payout * (play_val / total_play), 2)
-            if (is_qualified and total_play > 0)
-            else 0.0
-        )
+        allocated_est = allocated_by_idx.get(idx, 0.0) if is_qualified else 0.0
         video_rows.append(
             {
                 "bvid": bvid,

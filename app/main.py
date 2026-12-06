@@ -10,7 +10,7 @@ from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.auth import AdminVerifyRateLimiter
+from app.auth import AdminVerifyRateLimiter, PublicLookupRateLimiter
 from app.bilibili.collectors import CrawlService
 from app.config import STATIC_DIR
 from app.database import Database, db as default_db
@@ -87,9 +87,16 @@ class _MemoryFileCache:
         }
         if extra_headers:
             headers.update(extra_headers)
-        inm = request.headers.get("if-none-match", "")
-        if inm and (inm.strip() == etag or etag in [p.strip() for p in inm.split(",")]):
-            return Response(status_code=304, headers=headers)
+        inm = request.headers.get("if-none-match", "").strip()
+        if inm:
+            if inm == "*":
+                return Response(status_code=304, headers=headers)
+            norm_etag = etag[2:] if etag.startswith("W/") else etag
+            for part in inm.split(","):
+                cand = part.strip()
+                norm_cand = cand[2:] if cand.startswith("W/") else cand
+                if cand == etag or norm_cand == norm_etag:
+                    return Response(status_code=304, headers=headers)
         return Response(content=content, media_type=self._media_type, headers=headers)
 
 
@@ -128,6 +135,7 @@ def create_app(
     application.state.scheduler = scheduler_mgr
     application.state.enable_scheduler = enable_scheduler
     application.state.admin_rate_limiter = AdminVerifyRateLimiter()
+    application.state.zone_lookup_rate_limiter = PublicLookupRateLimiter()
 
     application.include_router(admin_router)
     application.include_router(accounts_router)

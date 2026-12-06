@@ -48,6 +48,7 @@ _INTERNAL_SYNC_SETTING_PREFIXES = (
     "last_full_video_sync_ts_",
     "video_sync_rule_",
     "last_archive_count_",
+    "monitoring_started_ts_",
 )
 
 
@@ -175,12 +176,14 @@ def _resolve_video_play_count_7d_view(
         return (cur_play, "tracking")
 
     prev_ts = int(stored_play_7d_ts or 0)
-    if (
-        stored_play_7d is not None
-        and 0 < prev_ts <= target_ts
-        and (target_ts - prev_ts) <= SEVEN_DAY_BRACKET_TOLERANCE_SECONDS
-    ):
-        return (max(0, int(stored_play_7d)), "locked")
+    if stored_play_7d is not None and 0 < prev_ts <= target_ts:
+        gap_before = target_ts - prev_ts
+        since_target = now_ts - target_ts
+        if since_target <= SEVEN_DAY_BRACKET_TOLERANCE_SECONDS:
+            if gap_before <= SEVEN_DAY_BRACKET_TOLERANCE_SECONDS:
+                return (max(0, int(stored_play_7d)), "tracking")
+        elif gap_before <= SEVEN_DAY_SINGLE_SIDE_TOLERANCE_SECONDS:
+            return (max(0, int(stored_play_7d)), "locked")
     return (None, "unavailable")
 
 
@@ -194,9 +197,16 @@ def _compute_play_rate_update(
     old_fast_until: int,
     old_hot_until: int,
     old_zero_streak: int,
-) -> tuple[int, float, int, int, int, int]:
-    """Compute monotonic play_count, smoothed play_rate_per_hour, and surge wake-up state."""
-    effective_play = max(max(0, int(old_play)), max(0, int(new_play)))
+    old_base_play: Optional[int] = None,
+) -> tuple[int, float, int, int, int, int, int]:
+    """Compute monotonic play_count, smoothed play_rate_per_hour, surge wake-up state, and base play."""
+    old_play_safe = max(0, int(old_play))
+    effective_play = max(old_play_safe, max(0, int(new_play)))
+    base_play = (
+        old_play_safe
+        if (old_base_play is None or int(old_base_play) < 0)
+        else max(0, int(old_base_play))
+    )
     if old_play_ts <= 0:
         return (
             effective_play,
@@ -205,10 +215,11 @@ def _compute_play_rate_update(
             int(old_fast_until or 0),
             int(old_hot_until or 0),
             max(0, int(old_zero_streak or 0)),
+            effective_play,
         )
 
     dt = int(now_ts) - int(old_play_ts)
-    delta = max(0, effective_play - max(0, int(old_play)))
+    delta = max(0, effective_play - base_play)
     if dt < PLAY_RATE_MIN_INTERVAL_SEC or (delta < 15 and dt < PLAY_RATE_SETTLE_INTERVAL_SEC):
         return (
             effective_play,
@@ -217,6 +228,7 @@ def _compute_play_rate_update(
             int(old_fast_until or 0),
             int(old_hot_until or 0),
             max(0, int(old_zero_streak or 0)),
+            base_play,
         )
 
     instant_rate = round(delta * 3600.0 / dt, 2)
@@ -237,7 +249,7 @@ def _compute_play_rate_update(
         new_hot = max(new_hot, int(now_ts) + HOT_STICKY_SECONDS)
         new_streak = 0
 
-    return (effective_play, new_rate, int(now_ts), new_fast, new_hot, new_streak)
+    return (effective_play, new_rate, int(now_ts), new_fast, new_hot, new_streak, effective_play)
 
 
 def _split_legacy_online_raw(raw: str) -> list[str]:
@@ -298,6 +310,52 @@ def _parse_retention_days(raw_val: Optional[str], default: int = 90) -> int:
         return default
 
 
+def _parse_int_setting(raw_val: Any, default: int, min_val: int) -> int:
+    text = str(raw_val if raw_val is not None else "").strip()
+    if not text:
+        return default
+    try:
+        return max(min_val, int(text))
+    except (ValueError, TypeError):
+        return default
+
+
+def _parse_bool_setting(raw_val: Any, default: bool = True) -> bool:
+    if isinstance(raw_val, bool):
+        return raw_val
+    if isinstance(raw_val, (int, float)):
+        return bool(raw_val)
+    text = str(raw_val if raw_val is not None else "").strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_iso_epoch(raw: Optional[str]) -> Optional[int]:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        return None
+
+
+_NUMERIC_SETTING_BOUNDS: dict[str, int] = {
+    "interval_minutes": 1,
+    "request_delay_ms": 50,
+    "video_sync_interval_minutes": 5,
+    "snapshot_retention_days": 0,
+}
+
+
 class Database:
     """SQLite persistence layer for settings, video cache, and crawl snapshots."""
 
@@ -325,6 +383,7 @@ class Database:
         self._launch_profile_cache: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
         self._launch_profile_lock = threading.Lock()
         self._write_version_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         self.init_schema()
 
     def close(self) -> None:
@@ -374,6 +433,7 @@ class Database:
         uid: Optional[str] = None,
         *,
         bvids: Optional[Iterable[str]] = None,
+        removed_bvids: Optional[Iterable[str]] = None,
         accounts: bool = False,
     ) -> None:
         clean_uid = (uid or "").strip()
@@ -393,10 +453,22 @@ class Database:
                     if clean_uid:
                         self._bvid_uid_map[b] = clean_uid
                         self._bvid_uid_map.move_to_end(b)
-                while len(self._bvid_versions) > BVID_VERSION_MAX_ENTRIES:
-                    self._bvid_versions.popitem(last=False)
-                while len(self._bvid_uid_map) > BVID_UID_MAP_MAX_ENTRIES:
-                    self._bvid_uid_map.popitem(last=False)
+            if removed_bvids:
+                for raw_bvid in removed_bvids:
+                    b = str(raw_bvid or "").strip()
+                    if not b:
+                        continue
+                    self._bvid_uid_map.pop(b, None)
+                    self._bvid_versions[b] = self._bvid_versions.get(b, 0) + 1
+                    self._bvid_versions.move_to_end(b)
+            evicted = False
+            while len(self._bvid_versions) > BVID_VERSION_MAX_ENTRIES:
+                self._bvid_versions.popitem(last=False)
+                evicted = True
+            if evicted:
+                self._global_version += 1
+            while len(self._bvid_uid_map) > BVID_UID_MAP_MAX_ENTRIES:
+                self._bvid_uid_map.popitem(last=False)
 
     def _mark_bvids_dirty(
         self,
@@ -420,8 +492,31 @@ class Database:
                     continue
                 self._bvid_versions[b] = self._bvid_versions.get(b, 0) + 1
                 self._bvid_versions.move_to_end(b)
+            evicted = False
             while len(self._bvid_versions) > BVID_VERSION_MAX_ENTRIES:
                 self._bvid_versions.popitem(last=False)
+                evicted = True
+            if evicted:
+                self._global_version += 1
+
+    def _purge_bvid_caches(
+        self, bvids: Iterable[str], *, uid: Optional[str] = None
+    ) -> None:
+        clean_uid = (uid or "").strip()
+        with self._write_version_lock:
+            for raw_bvid in bvids:
+                b = str(raw_bvid or "").strip()
+                if not b:
+                    continue
+                self._bvid_uid_map.pop(b, None)
+                self._bvid_versions.pop(b, None)
+            if clean_uid:
+                stale_keys = [
+                    b for b, u in self._bvid_uid_map.items() if u == clean_uid
+                ]
+                for b in stale_keys:
+                    self._bvid_uid_map.pop(b, None)
+                    self._bvid_versions.pop(b, None)
 
     def _remember_bvid_uid(self, bvid: str, uid: str) -> None:
         b = str(bvid or "").strip()
@@ -463,6 +558,58 @@ class Database:
         with self._launch_profile_lock:
             for raw_bvid in bvids:
                 self._launch_profile_cache.pop(str(raw_bvid or "").strip(), None)
+
+    def _evict_launch_profiles_in_window(
+        self, bvids: Iterable[str], collected_ts: int
+    ) -> None:
+        horizon_pad = LAUNCH_PROFILE_HORIZON_HOURS * 3600 + LAUNCH_PROFILE_SETTLE_PAD_SEC
+        with self._launch_profile_lock:
+            for raw_bvid in bvids:
+                b = str(raw_bvid or "").strip()
+                cached = self._launch_profile_cache.get(b)
+                if (
+                    cached is not None
+                    and cached[0] > 0
+                    and collected_ts <= cached[0] + horizon_pad
+                ):
+                    self._launch_profile_cache.pop(b, None)
+
+    @staticmethod
+    def _invalidate_launch_profiles_in_window(
+        conn: sqlite3.Connection,
+        bvids: list[str],
+        collected_ts: int,
+    ) -> list[str]:
+        """Delete persisted launch profiles if a sample lands within their [0..72h+pad] settle window."""
+        if not bvids:
+            return []
+        unique_bvids = list(dict.fromkeys(bvids))
+        horizon_pad = LAUNCH_PROFILE_HORIZON_HOURS * 3600 + LAUNCH_PROFILE_SETTLE_PAD_SEC
+        stale: list[str] = []
+        for i in range(0, len(unique_bvids), _SQLITE_CHUNK_SIZE):
+            chunk = unique_bvids[i : i + _SQLITE_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT bvid, pubdate
+                FROM video_launch_profiles
+                WHERE bvid IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall()
+            for r in rows:
+                pub = int(r["pubdate"] or 0)
+                if pub > 0 and collected_ts <= pub + horizon_pad:
+                    stale.append(str(r["bvid"]))
+        if stale:
+            for i in range(0, len(stale), _SQLITE_CHUNK_SIZE):
+                chunk = stale[i : i + _SQLITE_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM video_launch_profiles WHERE bvid IN ({placeholders})",
+                    chunk,
+                )
+        return stale
 
     def _open_read_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -507,10 +654,15 @@ class Database:
         """Share a single pooled read-only SQLite connection across multiple read queries on the current thread."""
         existing: Optional[sqlite3.Connection] = getattr(self._local, "read_conn", None)
         if existing is not None:
-            yield existing
+            try:
+                yield existing
+            except sqlite3.Error:
+                self._local.read_conn_broken = True
+                raise
             return
         conn = self._acquire_read_connection()
         self._local.read_conn = conn
+        self._local.read_conn_broken = False
         broken = False
         try:
             yield conn
@@ -518,7 +670,9 @@ class Database:
             broken = True
             raise
         finally:
+            broken = broken or bool(getattr(self._local, "read_conn_broken", False))
             self._local.read_conn = None
+            self._local.read_conn_broken = False
             self._release_read_connection(conn, broken=broken)
 
     @contextmanager
@@ -526,7 +680,11 @@ class Database:
         """Reuse the active thread-local read session if present, else checkout a pooled read-only connection."""
         existing: Optional[sqlite3.Connection] = getattr(self._local, "read_conn", None)
         if existing is not None:
-            yield existing
+            try:
+                yield existing
+            except sqlite3.Error:
+                self._local.read_conn_broken = True
+                raise
             return
         conn = self._acquire_read_connection()
         broken = False
@@ -542,304 +700,456 @@ class Database:
     def connection(
         self, *, _scoped: bool = False, _bump_version: bool = True
     ) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=30000;")
-        conn.execute("PRAGMA cache_size=-4000;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA temp_store=MEMORY;")
-        try:
-            yield conn
-            conn.commit()
-            if _bump_version:
-                if _scoped:
-                    pass
-                else:
+        with self._write_lock:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=30.0,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA foreign_keys=ON;")
+                conn.execute("PRAGMA busy_timeout=30000;")
+                conn.execute("PRAGMA cache_size=-4000;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA temp_store=MEMORY;")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                    if conn.in_transaction:
+                        conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                if _bump_version and not _scoped:
                     self._mark_global_dirty()
-        except Exception:
-            conn.rollback()
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _safe_add_column(conn: sqlite3.Connection, sql: str) -> bool:
+        """Execute ALTER TABLE ... ADD COLUMN tolerating concurrent multi-process duplicate column errors."""
+        try:
+            conn.execute(sql)
+            return True
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" in str(exc).lower():
+                return False
             raise
-        finally:
-            conn.close()
+
+    @classmethod
+    def _record_monitoring_started_ts(
+        cls, conn: sqlite3.Connection, uid: str, candidate_ts: int, now: str
+    ) -> None:
+        clean_uid = str(uid or "").strip()
+        ts_val = int(candidate_ts or 0)
+        if not clean_uid or ts_val <= 0:
+            return
+        key = f"monitoring_started_ts_{clean_uid}"
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if row is not None:
+            try:
+                existing = int(str(row["value"]).strip())
+                if 0 < existing <= ts_val:
+                    return
+            except (ValueError, TypeError):
+                pass
+        cls._upsert_setting(conn, key, str(ts_val), now)
+
+    @staticmethod
+    def _read_monitoring_started_ts(
+        conn: sqlite3.Connection, uid: str
+    ) -> tuple[int, Optional[int], Optional[int]]:
+        """Return (effective_monitoring_started_ts, snap_min_ts, stored_min_ts)."""
+        clean_uid = str(uid or "").strip()
+        min_snap_row = conn.execute(
+            "SELECT MIN(collected_at_ts) FROM account_snapshots WHERE uid = ?",
+            (clean_uid,),
+        ).fetchone()
+        snap_min: Optional[int] = (
+            int(min_snap_row[0])
+            if min_snap_row and min_snap_row[0] is not None and int(min_snap_row[0]) > 0
+            else None
+        )
+        stored_row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (f"monitoring_started_ts_{clean_uid}",),
+        ).fetchone()
+        stored_min: Optional[int] = None
+        if stored_row is not None:
+            try:
+                parsed = int(str(stored_row["value"]).strip())
+                if parsed > 0:
+                    stored_min = parsed
+            except (ValueError, TypeError):
+                stored_min = None
+        if snap_min is not None and stored_min is not None:
+            return (min(snap_min, stored_min), snap_min, stored_min)
+        if snap_min is not None:
+            return (snap_min, snap_min, stored_min)
+        if stored_min is not None:
+            return (stored_min, snap_min, stored_min)
+        return (0, None, None)
 
     def init_schema(self) -> None:
-        with self.connection() as conn:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA wal_autocheckpoint=2000;")
-            conn.execute("PRAGMA journal_size_limit=16777216;")
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
+        with self._write_lock:
+            setup_conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+            try:
+                setup_conn.execute("PRAGMA busy_timeout=30000;")
+                setup_conn.execute("PRAGMA journal_mode=WAL;")
+                setup_conn.execute("PRAGMA synchronous=NORMAL;")
+                setup_conn.execute("PRAGMA wal_autocheckpoint=2000;")
+                setup_conn.execute("PRAGMA journal_size_limit=16777216;")
+            finally:
+                setup_conn.close()
 
-                CREATE TABLE IF NOT EXISTS account_snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    uid TEXT NOT NULL,
-                    collected_at TEXT NOT NULL,
-                    collected_at_ts INTEGER NOT NULL,
-                    follower_count INTEGER,
-                    following_count INTEGER,
-                    online_viewers_total INTEGER,
-                    video_count INTEGER NOT NULL DEFAULT 0,
-                    videos_succeeded INTEGER NOT NULL DEFAULT 0,
-                    extra_metrics TEXT NOT NULL DEFAULT '{}',
-                    status TEXT NOT NULL DEFAULT 'success',
-                    error_message TEXT,
-                    duration_ms INTEGER
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_snapshots_uid_ts_cover
-                    ON account_snapshots (
-                        uid, collected_at_ts DESC, id DESC,
-                        follower_count, online_viewers_total, collected_at, status, video_count
-                    );
-
-                CREATE TABLE IF NOT EXISTS videos (
-                    bvid TEXT PRIMARY KEY,
-                    uid TEXT NOT NULL,
-                    aid INTEGER NOT NULL,
-                    title TEXT NOT NULL,
-                    pic TEXT NOT NULL DEFAULT '',
-                    pubdate INTEGER NOT NULL DEFAULT 0,
-                    duration INTEGER NOT NULL DEFAULT 0,
-                    play_count INTEGER NOT NULL DEFAULT 0,
-                    play_count_7d INTEGER,
-                    play_count_7d_ts INTEGER NOT NULL DEFAULT 0,
-                    play_count_7d_locked INTEGER NOT NULL DEFAULT 0,
-                    like_count INTEGER NOT NULL DEFAULT 0,
-                    coin_count INTEGER NOT NULL DEFAULT 0,
-                    reply_count INTEGER NOT NULL DEFAULT 0,
-                    tags_json TEXT NOT NULL DEFAULT '[]',
-                    tags_synced_at TEXT,
-                    tid INTEGER NOT NULL DEFAULT 0,
-                    tid_v2 INTEGER NOT NULL DEFAULT 0,
-                    zone_synced INTEGER NOT NULL DEFAULT 1,
-                    stats_synced_at TEXT,
-                    stats_play_count INTEGER,
-                    stats_backoff_until_ts INTEGER NOT NULL DEFAULT 0,
-                    online_backoff_until_ts INTEGER NOT NULL DEFAULT 0,
-                    cids_json TEXT NOT NULL DEFAULT '[]',
-                    last_online_count INTEGER NOT NULL DEFAULT 0,
-                    last_online_raw TEXT NOT NULL DEFAULT '',
-                    last_checked_at TEXT,
-                    hot_until_ts INTEGER NOT NULL DEFAULT 0,
-                    fast_until_ts INTEGER NOT NULL DEFAULT 0,
-                    zero_online_streak INTEGER NOT NULL DEFAULT 0,
-                    play_rate_per_hour REAL NOT NULL DEFAULT 0.0,
-                    last_play_ts INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_videos_uid_pubdate
-                    ON videos (uid, pubdate DESC);
-                CREATE INDEX IF NOT EXISTS idx_videos_uid_online_pubdate
-                    ON videos (uid, last_online_count DESC, pubdate DESC);
-                CREATE INDEX IF NOT EXISTS idx_videos_uid_online_play
-                    ON videos (uid, last_online_count DESC, play_count DESC);
-                CREATE INDEX IF NOT EXISTS idx_videos_uid_play_online
-                    ON videos (uid, play_count DESC, last_online_count DESC);
-
-                CREATE TABLE IF NOT EXISTS video_online_snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    snapshot_id INTEGER NOT NULL REFERENCES account_snapshots(id) ON DELETE CASCADE,
-                    bvid TEXT NOT NULL,
-                    collected_at_ts INTEGER,
-                    online_count INTEGER NOT NULL,
-                    online_raw TEXT NOT NULL DEFAULT '',
-                    play_count INTEGER,
-                    like_count INTEGER
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_video_snapshots_snapshot
-                    ON video_online_snapshots (snapshot_id);
-
-                CREATE TABLE IF NOT EXISTS video_pulse_snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    uid TEXT NOT NULL,
-                    bvid TEXT NOT NULL,
-                    collected_at TEXT NOT NULL,
-                    collected_at_ts INTEGER NOT NULL,
-                    online_count INTEGER NOT NULL,
-                    online_raw TEXT NOT NULL DEFAULT '',
-                    play_count INTEGER,
-                    like_count INTEGER
-                );
-
-                CREATE TABLE IF NOT EXISTS monitored_accounts (
-                    uid TEXT PRIMARY KEY,
-                    account_name TEXT NOT NULL DEFAULT '',
-                    account_face TEXT NOT NULL DEFAULT '',
-                    cookie TEXT NOT NULL DEFAULT '',
-                    enabled INTEGER NOT NULL DEFAULT 1,
-                    sort_order INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS earnings_frozen_snapshots (
-                    uid TEXT NOT NULL,
-                    period_id TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    frozen_at TEXT NOT NULL,
-                    PRIMARY KEY (uid, period_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS video_launch_profiles (
-                    bvid TEXT PRIMARY KEY,
-                    pubdate INTEGER NOT NULL,
-                    horizon_hours INTEGER NOT NULL DEFAULT 72,
-                    profile_json TEXT NOT NULL,
-                    updated_at_ts INTEGER NOT NULL
-                );
-                """
-            )
-            # Drop redundant prefix indexes superseded by idx_snapshots_uid_ts_cover
-            conn.execute("DROP INDEX IF EXISTS idx_snapshots_uid_ts;")
-            conn.execute("DROP INDEX IF EXISTS idx_snapshots_uid_ts_id;")
-
-            video_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(videos)").fetchall()
-            }
-            if "like_count" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN like_count INTEGER NOT NULL DEFAULT 0")
-            if "coin_count" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN coin_count INTEGER NOT NULL DEFAULT 0")
-            if "stats_synced_at" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN stats_synced_at TEXT")
-            if "stats_play_count" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN stats_play_count INTEGER")
-                conn.execute(
-                    "UPDATE videos SET stats_play_count = play_count WHERE stats_synced_at IS NOT NULL"
-                )
-            if "stats_backoff_until_ts" not in video_cols:
-                conn.execute(
-                    "ALTER TABLE videos ADD COLUMN stats_backoff_until_ts INTEGER NOT NULL DEFAULT 0"
-                )
-            if "online_backoff_until_ts" not in video_cols:
-                conn.execute(
-                    "ALTER TABLE videos ADD COLUMN online_backoff_until_ts INTEGER NOT NULL DEFAULT 0"
-                )
-            if "hot_until_ts" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN hot_until_ts INTEGER NOT NULL DEFAULT 0")
-            if "fast_until_ts" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN fast_until_ts INTEGER NOT NULL DEFAULT 0")
-            if "zero_online_streak" not in video_cols:
-                conn.execute(
-                    "ALTER TABLE videos ADD COLUMN zero_online_streak INTEGER NOT NULL DEFAULT 0"
-                )
-                dormant_cutoff = int(time.time()) - 14 * 86400
-                conn.execute(
+            with self.connection() as conn:
+                schema_statements = (
                     """
-                    UPDATE videos
-                    SET zero_online_streak = 2
-                    WHERE last_checked_at IS NOT NULL
-                      AND last_online_count = 0
-                      AND hot_until_ts = 0
-                      AND pubdate > 0
-                      AND pubdate < ?
+                    CREATE TABLE IF NOT EXISTS settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
                     """,
-                    (dormant_cutoff,),
+                    """
+                    CREATE TABLE IF NOT EXISTS account_snapshots (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        uid TEXT NOT NULL,
+                        collected_at TEXT NOT NULL,
+                        collected_at_ts INTEGER NOT NULL,
+                        follower_count INTEGER,
+                        following_count INTEGER,
+                        online_viewers_total INTEGER,
+                        video_count INTEGER NOT NULL DEFAULT 0,
+                        videos_succeeded INTEGER NOT NULL DEFAULT 0,
+                        extra_metrics TEXT NOT NULL DEFAULT '{}',
+                        status TEXT NOT NULL DEFAULT 'success',
+                        error_message TEXT,
+                        duration_ms INTEGER
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_snapshots_uid_ts_cover
+                        ON account_snapshots (
+                            uid, collected_at_ts DESC, id DESC,
+                            follower_count, online_viewers_total, collected_at, status, video_count
+                        )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS videos (
+                        bvid TEXT PRIMARY KEY,
+                        uid TEXT NOT NULL,
+                        aid INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        pic TEXT NOT NULL DEFAULT '',
+                        pubdate INTEGER NOT NULL DEFAULT 0,
+                        duration INTEGER NOT NULL DEFAULT 0,
+                        play_count INTEGER NOT NULL DEFAULT 0,
+                        play_count_7d INTEGER,
+                        play_count_7d_ts INTEGER NOT NULL DEFAULT 0,
+                        play_count_7d_locked INTEGER NOT NULL DEFAULT 0,
+                        like_count INTEGER NOT NULL DEFAULT 0,
+                        coin_count INTEGER NOT NULL DEFAULT 0,
+                        reply_count INTEGER NOT NULL DEFAULT 0,
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        tags_synced_at TEXT,
+                        tid INTEGER NOT NULL DEFAULT 0,
+                        tid_v2 INTEGER NOT NULL DEFAULT 0,
+                        zone_synced INTEGER NOT NULL DEFAULT 1,
+                        stats_synced_at TEXT,
+                        stats_play_count INTEGER,
+                        stats_backoff_until_ts INTEGER NOT NULL DEFAULT 0,
+                        online_backoff_until_ts INTEGER NOT NULL DEFAULT 0,
+                        cids_json TEXT NOT NULL DEFAULT '[]',
+                        last_online_count INTEGER NOT NULL DEFAULT 0,
+                        last_online_raw TEXT NOT NULL DEFAULT '',
+                        last_checked_at TEXT,
+                        hot_until_ts INTEGER NOT NULL DEFAULT 0,
+                        fast_until_ts INTEGER NOT NULL DEFAULT 0,
+                        zero_online_streak INTEGER NOT NULL DEFAULT 0,
+                        play_rate_per_hour REAL NOT NULL DEFAULT 0.0,
+                        play_rate_base_play INTEGER,
+                        last_play_ts INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_videos_uid_pubdate
+                        ON videos (uid, pubdate DESC)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_videos_uid_online_pubdate
+                        ON videos (uid, last_online_count DESC, pubdate DESC)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_videos_uid_online_play
+                        ON videos (uid, last_online_count DESC, play_count DESC)
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_videos_uid_play_online
+                        ON videos (uid, play_count DESC, last_online_count DESC)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS video_online_snapshots (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        snapshot_id INTEGER NOT NULL REFERENCES account_snapshots(id) ON DELETE CASCADE,
+                        bvid TEXT NOT NULL,
+                        collected_at_ts INTEGER,
+                        online_count INTEGER NOT NULL,
+                        online_raw TEXT NOT NULL DEFAULT '',
+                        play_count INTEGER,
+                        like_count INTEGER
+                    )
+                    """,
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_video_snapshots_snapshot
+                        ON video_online_snapshots (snapshot_id)
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS video_pulse_snapshots (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        uid TEXT NOT NULL,
+                        bvid TEXT NOT NULL,
+                        collected_at TEXT NOT NULL,
+                        collected_at_ts INTEGER NOT NULL,
+                        online_count INTEGER NOT NULL,
+                        online_raw TEXT NOT NULL DEFAULT '',
+                        play_count INTEGER,
+                        like_count INTEGER
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS monitored_accounts (
+                        uid TEXT PRIMARY KEY,
+                        account_name TEXT NOT NULL DEFAULT '',
+                        account_face TEXT NOT NULL DEFAULT '',
+                        cookie TEXT NOT NULL DEFAULT '',
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS earnings_frozen_snapshots (
+                        uid TEXT NOT NULL,
+                        period_id TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        frozen_at TEXT NOT NULL,
+                        PRIMARY KEY (uid, period_id)
+                    )
+                    """,
+                    """
+                    CREATE TABLE IF NOT EXISTS video_launch_profiles (
+                        bvid TEXT PRIMARY KEY,
+                        pubdate INTEGER NOT NULL,
+                        horizon_hours INTEGER NOT NULL DEFAULT 72,
+                        profile_json TEXT NOT NULL,
+                        updated_at_ts INTEGER NOT NULL
+                    )
+                    """,
                 )
-            if "play_rate_per_hour" not in video_cols:
+                for stmt in schema_statements:
+                    conn.execute(stmt)
+
+                # Drop redundant prefix indexes superseded by idx_snapshots_uid_ts_cover
+                conn.execute("DROP INDEX IF EXISTS idx_snapshots_uid_ts;")
+                conn.execute("DROP INDEX IF EXISTS idx_snapshots_uid_ts_id;")
+
+                video_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(videos)").fetchall()
+                }
+                if "like_count" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN like_count INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "coin_count" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN coin_count INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "stats_synced_at" not in video_cols:
+                    self._safe_add_column(conn, "ALTER TABLE videos ADD COLUMN stats_synced_at TEXT")
+                if "stats_play_count" not in video_cols:
+                    if self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN stats_play_count INTEGER"
+                    ):
+                        conn.execute(
+                            "UPDATE videos SET stats_play_count = play_count WHERE stats_synced_at IS NOT NULL"
+                        )
+                if "stats_backoff_until_ts" not in video_cols:
+                    self._safe_add_column(
+                        conn,
+                        "ALTER TABLE videos ADD COLUMN stats_backoff_until_ts INTEGER NOT NULL DEFAULT 0",
+                    )
+                if "online_backoff_until_ts" not in video_cols:
+                    self._safe_add_column(
+                        conn,
+                        "ALTER TABLE videos ADD COLUMN online_backoff_until_ts INTEGER NOT NULL DEFAULT 0",
+                    )
+                if "hot_until_ts" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN hot_until_ts INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "fast_until_ts" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN fast_until_ts INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "zero_online_streak" not in video_cols:
+                    if self._safe_add_column(
+                        conn,
+                        "ALTER TABLE videos ADD COLUMN zero_online_streak INTEGER NOT NULL DEFAULT 0",
+                    ):
+                        dormant_cutoff = int(time.time()) - 14 * 86400
+                        conn.execute(
+                            """
+                            UPDATE videos
+                            SET zero_online_streak = 2
+                            WHERE last_checked_at IS NOT NULL
+                              AND last_online_count = 0
+                              AND hot_until_ts = 0
+                              AND pubdate > 0
+                              AND pubdate < ?
+                            """,
+                            (dormant_cutoff,),
+                        )
+                if "play_rate_per_hour" not in video_cols:
+                    self._safe_add_column(
+                        conn,
+                        "ALTER TABLE videos ADD COLUMN play_rate_per_hour REAL NOT NULL DEFAULT 0.0",
+                    )
+                if "play_rate_base_play" not in video_cols:
+                    if self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN play_rate_base_play INTEGER"
+                    ):
+                        conn.execute(
+                            "UPDATE videos SET play_rate_base_play = play_count WHERE play_rate_base_play IS NULL"
+                        )
+                if "last_play_ts" not in video_cols:
+                    if self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN last_play_ts INTEGER NOT NULL DEFAULT 0"
+                    ):
+                        now_epoch = int(time.time())
+                        conn.execute(
+                            "UPDATE videos SET last_play_ts = ? WHERE last_play_ts = 0 AND play_count > 0",
+                            (now_epoch,),
+                        )
+                if "play_count_7d" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN play_count_7d INTEGER"
+                    )
+                if "play_count_7d_ts" not in video_cols:
+                    self._safe_add_column(
+                        conn,
+                        "ALTER TABLE videos ADD COLUMN play_count_7d_ts INTEGER NOT NULL DEFAULT 0",
+                    )
+                if "play_count_7d_locked" not in video_cols:
+                    self._safe_add_column(
+                        conn,
+                        "ALTER TABLE videos ADD COLUMN play_count_7d_locked INTEGER NOT NULL DEFAULT 0",
+                    )
+                if "tid" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN tid INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "tid_v2" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN tid_v2 INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "zone_synced" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN zone_synced INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "reply_count" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN reply_count INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "tags_json" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"
+                    )
+                if "tags_synced_at" not in video_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE videos ADD COLUMN tags_synced_at TEXT"
+                    )
+                video_snap_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(video_online_snapshots)").fetchall()
+                }
+                if "play_count" not in video_snap_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE video_online_snapshots ADD COLUMN play_count INTEGER"
+                    )
+                if "like_count" not in video_snap_cols:
+                    self._safe_add_column(
+                        conn, "ALTER TABLE video_online_snapshots ADD COLUMN like_count INTEGER"
+                    )
+                if "collected_at_ts" not in video_snap_cols:
+                    if self._safe_add_column(
+                        conn,
+                        "ALTER TABLE video_online_snapshots ADD COLUMN collected_at_ts INTEGER",
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE video_online_snapshots
+                            SET collected_at_ts = (
+                                SELECT s.collected_at_ts
+                                FROM account_snapshots s
+                                WHERE s.id = video_online_snapshots.snapshot_id
+                            )
+                            WHERE collected_at_ts IS NULL
+                            """
+                        )
+                # Covering indexes for zero-table-lookup video history queries (supersede legacy non-covering bvid indexes)
                 conn.execute(
-                    "ALTER TABLE videos ADD COLUMN play_rate_per_hour REAL NOT NULL DEFAULT 0.0"
-                )
-            if "last_play_ts" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN last_play_ts INTEGER NOT NULL DEFAULT 0")
-                now_epoch = int(time.time())
-                conn.execute(
-                    "UPDATE videos SET last_play_ts = ? WHERE last_play_ts = 0 AND play_count > 0",
-                    (now_epoch,),
-                )
-            if "play_count_7d" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN play_count_7d INTEGER")
-            if "play_count_7d_ts" not in video_cols:
-                conn.execute(
-                    "ALTER TABLE videos ADD COLUMN play_count_7d_ts INTEGER NOT NULL DEFAULT 0"
-                )
-            if "play_count_7d_locked" not in video_cols:
-                conn.execute(
-                    "ALTER TABLE videos ADD COLUMN play_count_7d_locked INTEGER NOT NULL DEFAULT 0"
-                )
-            if "tid" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN tid INTEGER NOT NULL DEFAULT 0")
-            if "tid_v2" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN tid_v2 INTEGER NOT NULL DEFAULT 0")
-            if "zone_synced" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN zone_synced INTEGER NOT NULL DEFAULT 0")
-            if "reply_count" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN reply_count INTEGER NOT NULL DEFAULT 0")
-            if "tags_json" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
-            if "tags_synced_at" not in video_cols:
-                conn.execute("ALTER TABLE videos ADD COLUMN tags_synced_at TEXT")
-            video_snap_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(video_online_snapshots)").fetchall()
-            }
-            if "play_count" not in video_snap_cols:
-                conn.execute("ALTER TABLE video_online_snapshots ADD COLUMN play_count INTEGER")
-            if "like_count" not in video_snap_cols:
-                conn.execute("ALTER TABLE video_online_snapshots ADD COLUMN like_count INTEGER")
-            if "collected_at_ts" not in video_snap_cols:
-                conn.execute(
-                    "ALTER TABLE video_online_snapshots ADD COLUMN collected_at_ts INTEGER"
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_video_snapshots_bvid_ts_cover
+                        ON video_online_snapshots (
+                            bvid, collected_at_ts DESC, snapshot_id DESC,
+                            online_count, online_raw, play_count, like_count
+                        )
+                    """
                 )
                 conn.execute(
                     """
-                    UPDATE video_online_snapshots
-                    SET collected_at_ts = (
-                        SELECT s.collected_at_ts
-                        FROM account_snapshots s
-                        WHERE s.id = video_online_snapshots.snapshot_id
-                    )
-                    WHERE collected_at_ts IS NULL
+                    CREATE INDEX IF NOT EXISTS idx_video_pulse_bvid_ts_cover
+                        ON video_pulse_snapshots (
+                            bvid, collected_at_ts DESC, id DESC,
+                            online_count, online_raw, play_count, like_count
+                        )
                     """
                 )
-            # Covering indexes for zero-table-lookup video history queries (supersede legacy non-covering bvid indexes)
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_video_snapshots_bvid_ts_cover
-                    ON video_online_snapshots (
-                        bvid, collected_at_ts DESC, snapshot_id DESC,
-                        online_count, online_raw, play_count, like_count
-                    )
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_video_pulse_bvid_ts_cover
-                    ON video_pulse_snapshots (
-                        bvid, collected_at_ts DESC, id DESC,
-                        online_count, online_raw, play_count, like_count
-                    )
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_video_pulse_ts
-                    ON video_pulse_snapshots (collected_at_ts)
-                """
-            )
-            conn.execute("DROP INDEX IF EXISTS idx_video_snapshots_bvid;")
-            conn.execute("DROP INDEX IF EXISTS idx_video_pulse_bvid_ts;")
-            conn.execute("DROP INDEX IF EXISTS idx_video_pulse_uid_ts;")
-            now = datetime.now(timezone.utc).astimezone().isoformat()
-            conn.executemany(
-                "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
-                [(key, str(default_val), now) for key, default_val in DEFAULT_SETTINGS.items()],
-            )
-            self._migrate_online_count_rule(conn, now)
-            self._migrate_initial_account(conn, now)
-            self._migrate_global_cookie(conn, now)
-            self._migrate_play_count_7d(conn, now)
-            self._seed_default_admin_password(conn, now)
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_video_pulse_ts
+                        ON video_pulse_snapshots (collected_at_ts)
+                    """
+                )
+                conn.execute("DROP INDEX IF EXISTS idx_video_snapshots_bvid;")
+                conn.execute("DROP INDEX IF EXISTS idx_video_pulse_bvid_ts;")
+                conn.execute("DROP INDEX IF EXISTS idx_video_pulse_uid_ts;")
+                now = datetime.now(timezone.utc).astimezone().isoformat()
+                conn.executemany(
+                    "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    [(key, str(default_val), now) for key, default_val in DEFAULT_SETTINGS.items()],
+                )
+                for min_row in conn.execute(
+                    "SELECT uid, MIN(collected_at_ts) AS min_ts FROM account_snapshots GROUP BY uid"
+                ).fetchall():
+                    if min_row["min_ts"] is not None:
+                        self._record_monitoring_started_ts(
+                            conn, str(min_row["uid"]), int(min_row["min_ts"]), now
+                        )
+                self._migrate_online_count_rule(conn, now)
+                self._migrate_initial_account(conn, now)
+                self._migrate_global_cookie(conn, now)
+                self._migrate_play_count_7d(conn, now)
+                self._seed_default_admin_password(conn, now)
 
     @classmethod
     def _migrate_play_count_7d(cls, conn: sqlite3.Connection, now: str) -> None:
@@ -1258,7 +1568,8 @@ class Database:
         uid = vals.get("uid", "").strip()
         if not uid:
             return
-        enabled_int = 1 if vals.get("enabled", "true").lower() == "true" else 0
+        enabled_int = 1 if _parse_bool_setting(vals.get("enabled", "true"), default=True) else 0
+        created_at_utc = datetime.now(timezone.utc).isoformat()
         conn.execute(
             """
             INSERT OR IGNORE INTO monitored_accounts (
@@ -1271,7 +1582,7 @@ class Database:
                 vals.get("account_face", "").strip(),
                 vals.get("cookie", "").strip(),
                 enabled_int,
-                now,
+                created_at_utc,
                 now,
             ),
         )
@@ -1373,7 +1684,7 @@ class Database:
             account_name = account["account_name"]
             account_face = account["account_face"]
         else:
-            enabled = raw.get("enabled", "true").lower() == "true"
+            enabled = _parse_bool_setting(raw.get("enabled", "true"), default=True)
             account_name = raw.get("account_name", "") if target_uid == raw.get("uid", "").strip() else ""
             account_face = raw.get("account_face", "") if target_uid == raw.get("uid", "").strip() else ""
 
@@ -1381,11 +1692,11 @@ class Database:
             "uid": target_uid,
             "has_cookie": bool(effective_cookie),
             "cookie_preview": _mask_cookie(effective_cookie),
-            "interval_minutes": max(1, int(raw.get("interval_minutes", "5") or 5)),
+            "interval_minutes": _parse_int_setting(raw.get("interval_minutes"), default=5, min_val=1),
             "enabled": enabled,
-            "request_delay_ms": max(50, int(raw.get("request_delay_ms", "200") or 200)),
-            "video_sync_interval_minutes": max(
-                5, int(raw.get("video_sync_interval_minutes", "30") or 30)
+            "request_delay_ms": _parse_int_setting(raw.get("request_delay_ms"), default=200, min_val=50),
+            "video_sync_interval_minutes": _parse_int_setting(
+                raw.get("video_sync_interval_minutes"), default=30, min_val=5
             ),
             "snapshot_retention_days": _parse_retention_days(raw.get("snapshot_retention_days")),
             "account_name": account_name,
@@ -1404,27 +1715,43 @@ class Database:
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
         now = datetime.now(timezone.utc).astimezone().isoformat()
+        created_at_utc = datetime.now(timezone.utc).isoformat()
         non_null_keys = [k for k, v in updates.items() if v is not None]
         is_internal_sync_only = bool(non_null_keys) and all(
             k.startswith(_INTERNAL_SYNC_SETTING_PREFIXES) for k in non_null_keys
         )
+
+        normalized_updates: dict[str, str] = {}
+        for key, value in updates.items():
+            if value is None:
+                continue
+            if key == "enabled":
+                normalized_updates[key] = (
+                    "true" if _parse_bool_setting(value, default=True) else "false"
+                )
+            elif key in _NUMERIC_SETTING_BOUNDS:
+                min_bound = _NUMERIC_SETTING_BOUNDS[key]
+                try:
+                    parsed_int = int(str(value).strip())
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"Invalid integer setting for {key}: {value!r}") from exc
+                normalized_updates[key] = str(max(min_bound, parsed_int))
+            elif isinstance(value, bool):
+                normalized_updates[key] = "true" if value else "false"
+            else:
+                normalized_updates[key] = str(value).strip()
+
         with self.connection(_scoped=True) as conn:
             current_uid_row = conn.execute(
                 "SELECT value FROM settings WHERE key = 'uid'"
             ).fetchone()
             old_uid = current_uid_row["value"].strip() if current_uid_row else ""
 
-            for key, value in updates.items():
-                if value is None:
-                    continue
-                if isinstance(value, bool):
-                    str_val = "true" if value else "false"
-                else:
-                    str_val = str(value).strip()
+            for key, str_val in normalized_updates.items():
                 self._upsert_setting(conn, key, str_val, now)
 
             target_uid = (
-                str(updates["uid"]).strip() if updates.get("uid") is not None else old_uid
+                normalized_updates["uid"] if "uid" in normalized_updates else old_uid
             )
             if target_uid and not is_internal_sync_only:
                 existing = conn.execute(
@@ -1435,15 +1762,14 @@ class Database:
                         "SELECT COALESCE(MAX(sort_order), -1) AS max_ord FROM monitored_accounts"
                     ).fetchone()
                     next_ord = int(max_row["max_ord"]) + 1 if max_row else 0
-                    enabled_val = (
-                        1
-                        if (
-                            str(updates.get("enabled", "true")).lower() == "true"
-                            if updates.get("enabled") is not None
-                            else True
-                        )
-                        else 0
+                    enabled_bool = (
+                        _parse_bool_setting(updates["enabled"], default=True)
+                        if updates.get("enabled") is not None
+                        else True
                     )
+                    enabled_val = 1 if enabled_bool else 0
+                    new_name = str(updates.get("account_name") or "").strip()
+                    new_face = str(updates.get("account_face") or "").strip()
                     conn.execute(
                         """
                         INSERT INTO monitored_accounts (
@@ -1452,19 +1778,27 @@ class Database:
                         """,
                         (
                             target_uid,
-                            str(updates.get("account_name") or "").strip(),
-                            str(updates.get("account_face") or "").strip(),
+                            new_name,
+                            new_face,
                             enabled_val,
                             next_ord,
-                            now,
+                            created_at_utc,
                             now,
                         ),
                     )
+                    if updates.get("account_name") is None:
+                        self._upsert_setting(conn, "account_name", new_name, now)
+                    if updates.get("account_face") is None:
+                        self._upsert_setting(conn, "account_face", new_face, now)
+                    if updates.get("enabled") is None:
+                        self._upsert_setting(
+                            conn, "enabled", "true" if enabled_bool else "false", now
+                        )
                 else:
                     acc_fields: list[str] = []
                     acc_params: list[Any] = []
                     if updates.get("enabled") is not None:
-                        en = 1 if str(updates["enabled"]).lower() == "true" else 0
+                        en = 1 if _parse_bool_setting(updates["enabled"], default=True) else 0
                         acc_fields.append("enabled = ?")
                         acc_params.append(en)
                     elif target_uid != old_uid:
@@ -1666,6 +2000,7 @@ class Database:
         clean_uid = str(uid).strip()
         clean_cookie = str(cookie or "").strip()
         now = datetime.now(timezone.utc).astimezone().isoformat()
+        created_at_utc = datetime.now(timezone.utc).isoformat()
         with self.connection(_scoped=True) as conn:
             max_row = conn.execute(
                 "SELECT COALESCE(MAX(sort_order), -1) AS max_ord FROM monitored_accounts"
@@ -1684,7 +2019,7 @@ class Database:
                     clean_cookie,
                     1 if enabled else 0,
                     next_ord,
-                    now,
+                    created_at_utc,
                     now,
                 ),
             )
@@ -1935,14 +2270,16 @@ class Database:
                 if deleted_bvids:
                     self._delete_video_snapshots_by_bvids(conn, deleted_bvids)
                 conn.execute("DELETE FROM video_pulse_snapshots WHERE uid = ?", (clean_uid,))
+                conn.execute("DELETE FROM earnings_frozen_snapshots WHERE uid = ?", (clean_uid,))
                 conn.execute("DELETE FROM videos WHERE uid = ?", (clean_uid,))
                 conn.execute(
-                    "DELETE FROM settings WHERE key IN (?, ?, ?, ?)",
+                    "DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?)",
                     (
                         f"last_video_sync_ts_{clean_uid}",
                         f"last_full_video_sync_ts_{clean_uid}",
                         f"video_sync_rule_{clean_uid}",
                         f"last_archive_count_{clean_uid}",
+                        f"monitoring_started_ts_{clean_uid}",
                     ),
                 )
 
@@ -1969,6 +2306,7 @@ class Database:
                 new_active = active_uid
 
         if delete_data:
+            self._purge_bvid_caches(deleted_bvids, uid=clean_uid)
             self._mark_global_dirty()
             if deleted_bvids:
                 self._evict_launch_profiles(deleted_bvids)
@@ -1991,36 +2329,58 @@ class Database:
         effective_now_ts = int(now_ts if now_ts is not None else now_dt.timestamp())
 
         bvids = list(dict.fromkeys(v["bvid"] for v in videos))
-        existing_map: dict[str, sqlite3.Row] = {}
+        existing_map: dict[str, dict[str, Any]] = {}
+        existing_bvids: set[str] = set()
+        old_uids_transferred: set[str] = set()
+        transferred_bvids: list[str] = []
+        clean_uid = str(uid).strip()
         with self.connection(_scoped=True) as conn:
             for i in range(0, len(bvids), _SQLITE_CHUNK_SIZE):
                 chunk = bvids[i : i + _SQLITE_CHUNK_SIZE]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
                     f"""
-                    SELECT bvid, pubdate, play_count, last_play_ts, play_rate_per_hour,
+                    SELECT bvid, uid, pubdate, play_count, play_rate_base_play,
+                           last_play_ts, play_rate_per_hour,
                            fast_until_ts, hot_until_ts, zero_online_streak,
-                           play_count_7d, play_count_7d_ts, play_count_7d_locked
+                           play_count_7d, play_count_7d_ts, play_count_7d_locked,
+                           like_count, coin_count, tid, tid_v2, zone_synced, stats_synced_at
                     FROM videos WHERE bvid IN ({placeholders})
                     """,
                     chunk,
                 ).fetchall()
                 for row in rows:
-                    existing_map[row["bvid"]] = row
+                    row_dict = dict(row)
+                    existing_map[row_dict["bvid"]] = row_dict
+                    existing_bvids.add(row_dict["bvid"])
 
             params = []
             for v in videos:
-                has_stats = (
-                    ("like_count" in v and v["like_count"] is not None)
-                    or ("coin_count" in v and v["coin_count"] is not None)
+                bvid = v["bvid"]
+                existing = existing_map.get(bvid)
+                if existing is not None:
+                    prev_uid = str(existing.get("uid") or "").strip()
+                    if prev_uid and prev_uid != clean_uid:
+                        old_uids_transferred.add(prev_uid)
+                        transferred_bvids.append(bvid)
+
+                has_like = "like_count" in v and v["like_count"] is not None
+                has_coin = "coin_count" in v and v["coin_count"] is not None
+                has_stats = has_like or has_coin
+                like_val = (
+                    max(0, int(v["like_count"]))
+                    if has_like
+                    else (int(existing["like_count"] or 0) if existing is not None else 0)
                 )
-                like_val = max(0, int(v.get("like_count") or 0)) if has_stats else 0
-                coin_val = max(0, int(v.get("coin_count") or 0)) if has_stats else 0
+                coin_val = (
+                    max(0, int(v["coin_count"]))
+                    if has_coin
+                    else (int(existing["coin_count"] or 0) if existing is not None else 0)
+                )
                 synced_val = v.get("stats_synced_at") or (now if has_stats else None)
                 incoming_play = max(0, int(v.get("play_count", 0)))
                 incoming_pubdate = int(v.get("pubdate", 0))
 
-                existing = existing_map.get(v["bvid"])
                 if existing is not None:
                     (
                         eff_play,
@@ -2029,6 +2389,7 @@ class Database:
                         fast_until,
                         hot_until,
                         zero_streak,
+                        play_base,
                     ) = _compute_play_rate_update(
                         old_play=int(existing["play_count"] or 0),
                         new_play=incoming_play,
@@ -2038,6 +2399,7 @@ class Database:
                         old_fast_until=int(existing["fast_until_ts"] or 0),
                         old_hot_until=int(existing["hot_until_ts"] or 0),
                         old_zero_streak=int(existing["zero_online_streak"] or 0),
+                        old_base_play=existing.get("play_rate_base_play"),
                     )
                     effective_pubdate = (
                         incoming_pubdate if incoming_pubdate > 0 else int(existing["pubdate"] or 0)
@@ -2054,6 +2416,11 @@ class Database:
                     eff_play = incoming_play
                     play_rate = max(0.0, float(v.get("play_rate_per_hour") or 0.0))
                     play_ts = int(v.get("last_play_ts") or effective_now_ts)
+                    play_base = (
+                        max(0, int(v["play_rate_base_play"]))
+                        if v.get("play_rate_base_play") is not None
+                        else eff_play
+                    )
                     fast_until = int(v.get("fast_until_ts") or 0)
                     hot_until = int(v.get("hot_until_ts") or 0)
                     zero_streak = max(0, int(v.get("zero_online_streak") or 0))
@@ -2070,9 +2437,14 @@ class Database:
                 stats_play_val = eff_play if synced_val is not None else None
                 tid_val = max(0, int(v.get("tid") or 0))
                 tid_v2_val = max(0, int(v.get("tid_v2") or 0))
+                zone_synced_insert = (
+                    int(v["zone_synced"])
+                    if ("zone_synced" in v and v["zone_synced"] is not None)
+                    else (1 if (tid_v2_val > 0 or has_stats) else 0)
+                )
                 params.append(
                     (
-                        v["bvid"],
+                        bvid,
                         uid,
                         int(v["aid"]),
                         v["title"],
@@ -2087,7 +2459,7 @@ class Database:
                         coin_val,
                         tid_val,
                         tid_v2_val,
-                        1,
+                        zone_synced_insert,
                         synced_val,
                         stats_play_val,
                         json.dumps(v.get("cids", []), ensure_ascii=False),
@@ -2095,10 +2467,35 @@ class Database:
                         fast_until,
                         zero_streak,
                         play_rate,
+                        play_base,
                         play_ts,
                         now,
                     )
                 )
+                # Keep in-memory state current for intra-batch duplicate bvids
+                prev_locked = int(existing["play_count_7d_locked"] or 0) if existing is not None else 0
+                prev_zone_synced = int(existing["zone_synced"] or 0) if existing is not None else zone_synced_insert
+                existing_map[bvid] = {
+                    "bvid": bvid,
+                    "uid": clean_uid,
+                    "pubdate": effective_pubdate,
+                    "play_count": eff_play,
+                    "play_rate_base_play": play_base,
+                    "last_play_ts": play_ts,
+                    "play_rate_per_hour": play_rate,
+                    "fast_until_ts": max(int(existing["fast_until_ts"] or 0), fast_until) if existing is not None else fast_until,
+                    "hot_until_ts": max(int(existing["hot_until_ts"] or 0), hot_until) if existing is not None else hot_until,
+                    "zero_online_streak": zero_streak,
+                    "play_count_7d": existing["play_count_7d"] if (existing is not None and prev_locked) else play_7d,
+                    "play_count_7d_ts": int(existing["play_count_7d_ts"] or 0) if (existing is not None and prev_locked) else play_7d_ts,
+                    "play_count_7d_locked": max(prev_locked, play_7d_locked),
+                    "like_count": like_val,
+                    "coin_count": coin_val,
+                    "tid": tid_val if tid_val > 0 else (int(existing["tid"] or 0) if existing is not None else 0),
+                    "tid_v2": tid_v2_val if tid_v2_val > 0 else (int(existing["tid_v2"] or 0) if existing is not None else 0),
+                    "zone_synced": 1 if tid_v2_val > 0 else prev_zone_synced,
+                    "stats_synced_at": synced_val or (existing["stats_synced_at"] if existing is not None else None),
+                }
 
             conn.executemany(
                 """
@@ -2108,8 +2505,8 @@ class Database:
                     like_count, coin_count, tid, tid_v2, zone_synced,
                     stats_synced_at, stats_play_count, cids_json,
                     hot_until_ts, fast_until_ts, zero_online_streak, play_rate_per_hour,
-                    last_play_ts, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    play_rate_base_play, last_play_ts, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(bvid) DO UPDATE SET
                     uid=excluded.uid,
                     aid=excluded.aid,
@@ -2163,13 +2560,25 @@ class Database:
                     fast_until_ts=MAX(videos.fast_until_ts, excluded.fast_until_ts),
                     zero_online_streak=excluded.zero_online_streak,
                     play_rate_per_hour=excluded.play_rate_per_hour,
+                    play_rate_base_play=excluded.play_rate_base_play,
                     last_play_ts=excluded.last_play_ts,
                     updated_at=excluded.updated_at
                 """,
                 params,
             )
-        has_new_videos = len(existing_map) < len(bvids)
-        self._mark_uid_dirty(uid, accounts=has_new_videos)
+            if transferred_bvids:
+                unique_transferred = list(dict.fromkeys(transferred_bvids))
+                for i in range(0, len(unique_transferred), _SQLITE_CHUNK_SIZE):
+                    chunk = unique_transferred[i : i + _SQLITE_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"UPDATE video_pulse_snapshots SET uid = ? WHERE bvid IN ({placeholders})",
+                        [uid, *chunk],
+                    )
+        has_new_videos = len(existing_bvids) < len(bvids)
+        for old_u in old_uids_transferred:
+            self._mark_uid_dirty(old_u, accounts=True)
+        self._mark_uid_dirty(uid, bvids=bvids, accounts=has_new_videos or bool(old_uids_transferred))
 
     def update_video_stats_batch(
         self, items: list[dict[str, Any]], now_ts: Optional[int] = None
@@ -2186,7 +2595,7 @@ class Database:
         effective_now_ts = int(now_ts if now_ts is not None else now_dt.timestamp())
 
         bvids = list(dict.fromkeys(item["bvid"] for item in items))
-        existing_map: dict[str, sqlite3.Row] = {}
+        existing_map: dict[str, dict[str, Any]] = {}
         affected_uids: set[str] = set()
         with self.connection(_scoped=True) as conn:
             for i in range(0, len(bvids), _SQLITE_CHUNK_SIZE):
@@ -2194,7 +2603,8 @@ class Database:
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
                     f"""
-                    SELECT bvid, uid, pubdate, play_count, last_play_ts, play_rate_per_hour,
+                    SELECT bvid, uid, pubdate, play_count, play_rate_base_play,
+                           last_play_ts, play_rate_per_hour,
                            fast_until_ts, hot_until_ts, zero_online_streak,
                            play_count_7d, play_count_7d_ts, play_count_7d_locked
                     FROM videos WHERE bvid IN ({placeholders})
@@ -2202,9 +2612,10 @@ class Database:
                     chunk,
                 ).fetchall()
                 for row in rows:
-                    existing_map[row["bvid"]] = row
-                    if row["uid"]:
-                        affected_uids.add(str(row["uid"]).strip())
+                    row_dict = dict(row)
+                    existing_map[row_dict["bvid"]] = row_dict
+                    if row_dict["uid"]:
+                        affected_uids.add(str(row_dict["uid"]).strip())
 
             params = []
             for item in items:
@@ -2219,6 +2630,7 @@ class Database:
                         fast_until,
                         hot_until,
                         zero_streak,
+                        play_base,
                     ) = _compute_play_rate_update(
                         old_play=int(existing["play_count"] or 0),
                         new_play=incoming_play,
@@ -2228,6 +2640,7 @@ class Database:
                         old_fast_until=int(existing["fast_until_ts"] or 0),
                         old_hot_until=int(existing["hot_until_ts"] or 0),
                         old_zero_streak=int(existing["zero_online_streak"] or 0),
+                        old_base_play=existing.get("play_rate_base_play"),
                     )
                     play_7d, play_7d_ts, play_7d_locked = _compute_play_count_7d_update(
                         pubdate=int(existing["pubdate"] or 0),
@@ -2237,10 +2650,24 @@ class Database:
                         old_play_7d_ts=int(existing["play_count_7d_ts"] or 0),
                         old_locked=int(existing["play_count_7d_locked"] or 0),
                     )
+                    # Keep in-memory state current for intra-batch duplicate bvids
+                    prev_locked = int(existing["play_count_7d_locked"] or 0)
+                    existing["play_count"] = eff_play
+                    existing["play_rate_base_play"] = play_base
+                    existing["last_play_ts"] = play_ts
+                    existing["play_rate_per_hour"] = play_rate
+                    existing["fast_until_ts"] = max(int(existing["fast_until_ts"] or 0), fast_until)
+                    existing["hot_until_ts"] = max(int(existing["hot_until_ts"] or 0), hot_until)
+                    existing["zero_online_streak"] = zero_streak
+                    if not prev_locked:
+                        existing["play_count_7d"] = play_7d
+                        existing["play_count_7d_ts"] = play_7d_ts
+                    existing["play_count_7d_locked"] = max(prev_locked, play_7d_locked)
                 else:
                     eff_play = incoming_play
                     play_rate = 0.0
                     play_ts = effective_now_ts
+                    play_base = eff_play
                     fast_until = 0
                     hot_until = 0
                     zero_streak = 0
@@ -2284,6 +2711,7 @@ class Database:
                         eff_play,
                         0,
                         play_rate,
+                        play_base,
                         play_ts,
                         fast_until,
                         hot_until,
@@ -2296,7 +2724,7 @@ class Database:
             conn.executemany(
                 """
                 UPDATE videos
-                SET play_count = ?,
+                SET play_count = MAX(play_count, ?),
                     play_count_7d = CASE
                         WHEN play_count_7d_locked = 1 THEN play_count_7d
                         ELSE ?
@@ -2318,6 +2746,7 @@ class Database:
                     stats_play_count = ?,
                     stats_backoff_until_ts = ?,
                     play_rate_per_hour = ?,
+                    play_rate_base_play = ?,
                     last_play_ts = ?,
                     fast_until_ts = MAX(fast_until_ts, ?),
                     hot_until_ts = MAX(hot_until_ts, ?),
@@ -2335,7 +2764,17 @@ class Database:
             return
         unique_bvids = list(dict.fromkeys(bvids))
         now = datetime.now(timezone.utc).astimezone().isoformat()
+        affected_uids: set[str] = set()
         with self.connection(_scoped=True) as conn:
+            for i in range(0, len(unique_bvids), _SQLITE_CHUNK_SIZE):
+                chunk = unique_bvids[i : i + _SQLITE_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in conn.execute(
+                    f"SELECT DISTINCT uid FROM videos WHERE bvid IN ({placeholders})",
+                    chunk,
+                ).fetchall():
+                    if row["uid"]:
+                        affected_uids.add(str(row["uid"]).strip())
             conn.executemany(
                 """
                 UPDATE videos
@@ -2345,7 +2784,7 @@ class Database:
                 """,
                 [(int(backoff_until_ts), now, bvid) for bvid in unique_bvids],
             )
-        self._bump_write_version()
+        self._mark_bvids_dirty(unique_bvids, uids=affected_uids)
 
     def set_video_online_backoff_batch(
         self,
@@ -2414,7 +2853,7 @@ class Database:
                             [uid, *chunk],
                         )
         if to_delete:
-            self._mark_uid_dirty(uid, bvids=to_delete, accounts=True)
+            self._mark_uid_dirty(uid, removed_bvids=to_delete, accounts=True)
             self._evict_launch_profiles(to_delete)
         return len(to_delete)
 
@@ -2441,7 +2880,12 @@ class Database:
         items = []
         for r in rows:
             raw_cids = r["cids_json"]
-            cids = [] if (not raw_cids or raw_cids == "[]") else json.loads(raw_cids)
+            try:
+                cids = [] if (not raw_cids or raw_cids == "[]") else json.loads(raw_cids)
+                if not isinstance(cids, list):
+                    cids = []
+            except (ValueError, TypeError):
+                cids = []
             raw_tags = r["tags_json"]
             try:
                 tags = [] if (not raw_tags or raw_tags == "[]") else json.loads(raw_tags)
@@ -2574,7 +3018,12 @@ class Database:
         return payload
 
     def save_earnings_frozen_snapshot(
-        self, uid: str, period_id: str, payload: dict[str, Any]
+        self,
+        uid: str,
+        period_id: str,
+        payload: dict[str, Any],
+        *,
+        overwrite: bool = False,
     ) -> str:
         """Persist a frozen earnings snapshot for an ended period."""
         frozen_at = datetime.now(timezone.utc).astimezone().isoformat()
@@ -2586,19 +3035,41 @@ class Database:
                 "frozen_at": frozen_at,
             }
         raw_json = json.dumps(stored, ensure_ascii=False)
+        actual_frozen_at = frozen_at
         with self.connection(_scoped=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO earnings_frozen_snapshots (uid, period_id, payload_json, frozen_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(uid, period_id) DO UPDATE SET
-                    payload_json = excluded.payload_json,
-                    frozen_at = excluded.frozen_at
-                """,
-                (uid, period_id, raw_json, frozen_at),
-            )
-        self._bump_write_version()
-        return frozen_at
+            if overwrite:
+                conn.execute(
+                    """
+                    INSERT INTO earnings_frozen_snapshots (uid, period_id, payload_json, frozen_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(uid, period_id) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        frozen_at = excluded.frozen_at
+                    """,
+                    (uid, period_id, raw_json, frozen_at),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO earnings_frozen_snapshots (uid, period_id, payload_json, frozen_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(uid, period_id) DO NOTHING
+                    """,
+                    (uid, period_id, raw_json, frozen_at),
+                )
+                if cur.rowcount == 0:
+                    row = conn.execute(
+                        """
+                        SELECT frozen_at
+                        FROM earnings_frozen_snapshots
+                        WHERE uid = ? AND period_id = ?
+                        """,
+                        (uid, period_id),
+                    ).fetchone()
+                    if row is not None and row["frozen_at"]:
+                        actual_frozen_at = str(row["frozen_at"])
+        self._mark_uid_dirty(uid)
+        return actual_frozen_at
 
     def get_crawl_videos(self, uid: str) -> list[dict[str, Any]]:
         """Fetch minimal video scheduling/polling fields without parsing cids_json or resolving UI zone metadata."""
@@ -2662,13 +3133,13 @@ class Database:
             last_online_count, last_online_raw, last_checked_at
         """
         with self.read_connection() as conn:
-            if top_limit is not None and top_limit > 0:
+            if top_limit is not None:
                 total_row = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM videos WHERE uid = ?", (uid,)
                 ).fetchone()
                 total_videos = int(total_row["cnt"]) if total_row else 0
-                if total_videos == 0:
-                    return ([], 0)
+                if top_limit <= 0 or total_videos == 0:
+                    return ([], total_videos)
                 online_rows = conn.execute(
                     f"""
                     SELECT {select_cols}
@@ -2760,7 +3231,7 @@ class Database:
                 "UPDATE videos SET cids_json = ?, updated_at = ? WHERE bvid = ?",
                 (json.dumps(cids, ensure_ascii=False), now, bvid),
             )
-        self._mark_uid_dirty(uid_val)
+        self._mark_uid_dirty(uid_val, bvids=[bvid])
 
     @staticmethod
     def _resolve_video_snapshot_rows(
@@ -2807,11 +3278,26 @@ class Database:
         """Update videos table online state, zero_online_streak, hot_until_ts, and fast_until_ts."""
         hot_until_ts = collected_ts + HOT_STICKY_SECONDS
         fast_until_ts = collected_ts + FAST_STICKY_SECONDS
+        unique_bvids = list(dict.fromkeys(item["bvid"] for item in video_online_items))
+        existing_checked_ts: dict[str, Optional[int]] = {}
+        for i in range(0, len(unique_bvids), _SQLITE_CHUNK_SIZE):
+            chunk = unique_bvids[i : i + _SQLITE_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT bvid, last_checked_at FROM videos WHERE bvid IN ({placeholders})",
+                chunk,
+            ).fetchall():
+                existing_checked_ts[row["bvid"]] = _parse_iso_epoch(row["last_checked_at"])
+
         video_updates: list[tuple[Any, ...]] = []
         for item in video_online_items:
             bvid = item["bvid"]
-            online_count = int(item["online_count"])
+            prev_ts = existing_checked_ts.get(bvid)
+            if prev_ts is not None and collected_ts < prev_ts:
+                continue
+            online_count = max(0, int(item["online_count"]))
             online_raw = item.get("online_raw", "")
+            existing_checked_ts[bvid] = collected_ts
             video_updates.append(
                 (
                     online_count,
@@ -2826,6 +3312,8 @@ class Database:
                     bvid,
                 )
             )
+        if not video_updates:
+            return
         conn.executemany(
             """
             UPDATE videos
@@ -2868,6 +3356,8 @@ class Database:
         dt = collected_at or datetime.now(timezone.utc).astimezone()
         collected_iso = dt.isoformat()
         collected_ts = int(dt.timestamp())
+        item_bvids = [item["bvid"] for item in video_online_items]
+        stale_profile_bvids: list[str] = []
 
         with self.connection(_scoped=True) as conn:
             cur = conn.execute(
@@ -2894,6 +3384,7 @@ class Database:
                 ),
             )
             snapshot_id = int(cur.lastrowid)
+            self._record_monitoring_started_ts(conn, uid, collected_ts, collected_iso)
 
             if video_online_items:
                 fallback_plays, fallback_likes = self._resolve_video_snapshot_rows(
@@ -2904,7 +3395,7 @@ class Database:
                 ] = []
                 for item in video_online_items:
                     bvid = item["bvid"]
-                    online_count = int(item["online_count"])
+                    online_count = max(0, int(item["online_count"]))
                     online_raw = item.get("online_raw", "")
                     raw_play_count = item.get("play_count")
                     play_count_val = (
@@ -2942,9 +3433,16 @@ class Database:
                 self._apply_video_online_updates(
                     conn, video_online_items, collected_iso, collected_ts
                 )
+                stale_profile_bvids = self._invalidate_launch_profiles_in_window(
+                    conn, item_bvids, collected_ts
+                )
+        if stale_profile_bvids:
+            self._evict_launch_profiles(stale_profile_bvids)
+        if item_bvids:
+            self._evict_launch_profiles_in_window(item_bvids, collected_ts)
         self._mark_uid_dirty(
             uid,
-            bvids=[item["bvid"] for item in video_online_items],
+            bvids=item_bvids,
             accounts=True,
         )
         return snapshot_id
@@ -2961,6 +3459,8 @@ class Database:
         dt = collected_at or datetime.now(timezone.utc).astimezone()
         collected_iso = dt.isoformat()
         collected_ts = int(dt.timestamp())
+        item_bvids = [item["bvid"] for item in video_online_items]
+        stale_profile_bvids: list[str] = []
 
         with self.connection(_scoped=True) as conn:
             fallback_plays, fallback_likes = self._resolve_video_snapshot_rows(
@@ -2971,7 +3471,7 @@ class Database:
             ] = []
             for item in video_online_items:
                 bvid = item["bvid"]
-                online_count = int(item["online_count"])
+                online_count = max(0, int(item["online_count"]))
                 online_raw = item.get("online_raw", "")
                 raw_play_count = item.get("play_count")
                 play_count_val = (
@@ -3011,15 +3511,28 @@ class Database:
             self._apply_video_online_updates(
                 conn, video_online_items, collected_iso, collected_ts
             )
+            stale_profile_bvids = self._invalidate_launch_profiles_in_window(
+                conn, item_bvids, collected_ts
+            )
+        if stale_profile_bvids:
+            self._evict_launch_profiles(stale_profile_bvids)
+        self._evict_launch_profiles_in_window(item_bvids, collected_ts)
         self._mark_uid_dirty(
             uid,
-            bvids=[item["bvid"] for item in video_online_items],
+            bvids=item_bvids,
             accounts=False,
         )
         return len(pulse_rows)
 
     @staticmethod
     def _row_to_snapshot(row: sqlite3.Row) -> dict[str, Any]:
+        raw_extra = row["extra_metrics"]
+        try:
+            extra_metrics = json.loads(raw_extra) if raw_extra else {}
+            if not isinstance(extra_metrics, dict):
+                extra_metrics = {}
+        except (ValueError, TypeError):
+            extra_metrics = {}
         return {
             "id": row["id"],
             "uid": row["uid"],
@@ -3030,7 +3543,7 @@ class Database:
             "online_viewers_total": row["online_viewers_total"],
             "video_count": row["video_count"],
             "videos_succeeded": row["videos_succeeded"],
-            "extra_metrics": json.loads(row["extra_metrics"] or "{}"),
+            "extra_metrics": extra_metrics,
             "status": row["status"],
             "error_message": row["error_message"],
             "duration_ms": row["duration_ms"],
@@ -3061,20 +3574,59 @@ class Database:
         return [self._row_to_snapshot(r) for r in reversed(rows)]
 
     @staticmethod
+    def _trim_downsampled_indices(
+        selected: set[int],
+        mandatory: set[int],
+        secondary: set[int],
+        max_points: int,
+        tail_start: int,
+    ) -> list[int]:
+        """Trim non-essential indices so len(result) <= max_points while always preserving mandatory indices."""
+        ordered = sorted(selected)
+        if len(ordered) <= max_points:
+            return ordered
+
+        essential = mandatory | secondary
+        removable_head = [idx for idx in ordered if idx not in essential and idx < tail_start]
+        removable_tail = [idx for idx in ordered if idx not in essential and idx >= tail_start]
+        removable_secondary = [idx for idx in ordered if idx in secondary and idx not in mandatory]
+
+        to_drop: set[int] = set()
+        for bucket in (removable_head, removable_tail, removable_secondary):
+            excess = len(ordered) - len(to_drop) - max_points
+            if excess <= 0:
+                break
+            if not bucket:
+                continue
+            if excess >= len(bucket):
+                to_drop.update(bucket)
+            else:
+                step = len(bucket) / excess
+                for k in range(excess):
+                    pos = min(len(bucket) - 1, int(k * step))
+                    while pos < len(bucket) and bucket[pos] in to_drop:
+                        pos += 1
+                    if pos < len(bucket):
+                        to_drop.add(bucket[pos])
+
+        return [idx for idx in ordered if idx not in to_drop]
+
+    @classmethod
     def _downsample_account_snapshots(
-        rows: list[dict[str, Any]], max_points: int = 480
+        cls, rows: list[dict[str, Any]], max_points: int = 480
     ) -> list[dict[str, Any]]:
         """Downsample overview chart snapshots chronologically while preserving endpoints, extrema, and live tail."""
         total = len(rows)
-        if total <= max_points or max_points < 16:
+        if total <= max_points or max_points < 8:
             return rows
 
-        tail_keep = min(48, total // 5)
+        tail_keep = min(48, total // 5, max(2, max_points // 4))
         head_count = total - tail_keep
-        target_head = max(16, max_points - tail_keep - 10)
+        target_head = max(4, max_points - tail_keep - 10)
         stride = head_count / target_head
 
-        must_keep: set[int] = {0, total - 1}
+        mandatory: set[int] = {0, total - 1}
+        secondary: set[int] = set()
         first_f_idx: Optional[int] = None
         last_f_idx: Optional[int] = None
         min_f_idx: Optional[int] = None
@@ -3116,25 +3668,21 @@ class Database:
                     max_o = o_val
                     max_o_idx = i
 
-        for idx in (
-            first_f_idx,
-            last_f_idx,
-            min_f_idx,
-            max_f_idx,
-            first_o_idx,
-            last_o_idx,
-            min_o_idx,
-            max_o_idx,
-        ):
+        for idx in (min_f_idx, max_f_idx, min_o_idx, max_o_idx):
             if idx is not None:
-                must_keep.add(idx)
+                mandatory.add(idx)
+        for idx in (first_f_idx, last_f_idx, first_o_idx, last_o_idx):
+            if idx is not None:
+                secondary.add(idx)
 
+        must_keep: set[int] = set(mandatory) | set(secondary)
         for k in range(target_head):
             must_keep.add(min(head_count - 1, round(k * stride)))
         for i in range(max(0, head_count), total):
             must_keep.add(i)
 
-        return [rows[idx] for idx in sorted(must_keep)]
+        kept = cls._trim_downsampled_indices(must_keep, mandatory, secondary, max_points, head_count)
+        return [rows[idx] for idx in kept]
 
     def get_chart_snapshots(
         self,
@@ -3174,13 +3722,14 @@ class Database:
             }
             for r in reversed(rows)
         ]
+        truncated = total_in_window >= limit
         if max_points is not None and max_points > 0 and len(items) > max_points:
+            downsampled_items = self._downsample_account_snapshots(items, max_points=max_points)
             return (
-                self._downsample_account_snapshots(items, max_points=max_points),
-                True,
+                downsampled_items,
+                len(downsampled_items) < total_in_window or truncated,
                 total_in_window,
             )
-        truncated = total_in_window >= limit
         return (items, truncated, total_in_window)
 
     def get_multi_window_chart_snapshots(
@@ -3229,23 +3778,28 @@ class Database:
         ]
         all_ts = [int(item["collected_at_ts"] or 0) for item in all_items]
         truncated_root = len(all_items) >= limit
+        oldest_ts = all_ts[0] if all_ts else 0
 
         result: dict[str, dict[str, Any]] = {}
         for h in clean_hours:
             if h == 0:
                 window_items = all_items
+                window_truncated = truncated_root
             else:
                 cutoff = now_ts - h * 3600
                 start_idx = bisect.bisect_left(all_ts, cutoff)
                 window_items = all_items[start_idx:]
+                window_truncated = truncated_root and (
+                    h == max_window or (bool(all_ts) and oldest_ts >= cutoff)
+                )
 
             total_in_window = len(window_items)
             if max_points is not None and max_points > 0 and total_in_window > max_points:
                 snaps = self._downsample_account_snapshots(window_items, max_points=max_points)
-                downsampled = True
+                downsampled = len(snaps) < total_in_window or window_truncated
             else:
                 snaps = window_items
-                downsampled = truncated_root and (h == 0 or h == max_window)
+                downsampled = window_truncated
 
             result[str(h)] = {
                 "hours": h,
@@ -3356,10 +3910,12 @@ class Database:
                 "timezone": "Asia/Shanghai",
             }
 
+        now_epoch = int(now_ts) if now_ts is not None else int(now_dt.timestamp())
         t_day_before = int(day_before_start.timestamp())
         t_yesterday = int(yesterday_start.timestamp())
         t_today = int(today_start.timestamp())
         t_tomorrow = int(tomorrow_start.timestamp())
+        t_today_end = min(t_tomorrow, now_epoch + 1)
         tolerance_sec = 3600
 
         with self.read_connection() as conn:
@@ -3386,9 +3942,9 @@ class Database:
                 if (yesterday_last is not None and day_before_last is None)
                 else None
             )
-            today_last = _fetch_edge(t_today, t_tomorrow, latest=True)
+            today_last = _fetch_edge(t_today, t_today_end, latest=True)
             today_first = (
-                _fetch_edge(t_today, t_tomorrow, latest=False)
+                _fetch_edge(t_today, t_today_end, latest=False)
                 if (today_last is not None and yesterday_last is None)
                 else None
             )
@@ -3502,21 +4058,22 @@ class Database:
             "timezone": "Asia/Shanghai",
         }
 
-    @staticmethod
+    @classmethod
     def _downsample_video_history(
-        rows: list[dict[str, Any]], max_points: int = 320
+        cls, rows: list[dict[str, Any]], max_points: int = 320
     ) -> list[dict[str, Any]]:
         """Downsample video history chronologically while preserving endpoints and extrema."""
         total = len(rows)
         if total <= max_points or max_points < 8:
             return rows
 
-        tail_keep = min(32, total // 4)
+        tail_keep = min(32, total // 4, max(2, max_points // 4))
         head_count = total - tail_keep
-        target_head = max(16, max_points - tail_keep - 8)
+        target_head = max(4, max_points - tail_keep - 8)
         stride = head_count / target_head
 
-        must_keep: set[int] = {0, total - 1}
+        mandatory: set[int] = {0, total - 1}
+        secondary: set[int] = set()
         min_online_idx = 0
         max_online_idx = 0
         min_online = float("inf")
@@ -3571,30 +4128,27 @@ class Database:
                     max_like = l_val
                     max_like_idx = i
 
-        must_keep.add(min_online_idx)
-        must_keep.add(max_online_idx)
-        for idx in (
-            first_play_idx,
-            last_play_idx,
-            min_play_idx,
-            max_play_idx,
-            first_like_idx,
-            last_like_idx,
-            min_like_idx,
-            max_like_idx,
-        ):
+        mandatory.add(min_online_idx)
+        mandatory.add(max_online_idx)
+        for idx in (min_play_idx, max_play_idx, min_like_idx, max_like_idx):
             if idx is not None:
-                must_keep.add(idx)
+                mandatory.add(idx)
+        for idx in (first_play_idx, last_play_idx, first_like_idx, last_like_idx):
+            if idx is not None:
+                secondary.add(idx)
 
+        must_keep: set[int] = set(mandatory) | set(secondary)
         for k in range(target_head):
             must_keep.add(min(head_count - 1, round(k * stride)))
         for i in range(max(0, head_count), total):
             must_keep.add(i)
 
-        return [rows[idx] for idx in sorted(must_keep)]
+        kept = cls._trim_downsampled_indices(must_keep, mandatory, secondary, max_points, head_count)
+        return [rows[idx] for idx in kept]
 
-    @staticmethod
+    @classmethod
     def _downsample_video_history_tuples(
+        cls,
         rows: list[tuple[int, int, str, Optional[int], Optional[int]]],
         max_points: int = 320,
     ) -> list[tuple[int, int, str, Optional[int], Optional[int]]]:
@@ -3603,12 +4157,13 @@ class Database:
         if total <= max_points or max_points < 8:
             return rows
 
-        tail_keep = min(32, total // 4)
+        tail_keep = min(32, total // 4, max(2, max_points // 4))
         head_count = total - tail_keep
-        target_head = max(16, max_points - tail_keep - 8)
+        target_head = max(4, max_points - tail_keep - 8)
         stride = head_count / target_head
 
-        must_keep: set[int] = {0, total - 1}
+        mandatory: set[int] = {0, total - 1}
+        secondary: set[int] = set()
         min_online_idx = 0
         max_online_idx = 0
         min_online = float("inf")
@@ -3663,27 +4218,23 @@ class Database:
                     max_like = l_val
                     max_like_idx = i
 
-        must_keep.add(min_online_idx)
-        must_keep.add(max_online_idx)
-        for idx in (
-            first_play_idx,
-            last_play_idx,
-            min_play_idx,
-            max_play_idx,
-            first_like_idx,
-            last_like_idx,
-            min_like_idx,
-            max_like_idx,
-        ):
+        mandatory.add(min_online_idx)
+        mandatory.add(max_online_idx)
+        for idx in (min_play_idx, max_play_idx, min_like_idx, max_like_idx):
             if idx is not None:
-                must_keep.add(idx)
+                mandatory.add(idx)
+        for idx in (first_play_idx, last_play_idx, first_like_idx, last_like_idx):
+            if idx is not None:
+                secondary.add(idx)
 
+        must_keep: set[int] = set(mandatory) | set(secondary)
         for k in range(target_head):
             must_keep.add(min(head_count - 1, round(k * stride)))
         for i in range(max(0, head_count), total):
             must_keep.add(i)
 
-        return [rows[idx] for idx in sorted(must_keep)]
+        kept = cls._trim_downsampled_indices(must_keep, mandatory, secondary, max_points, head_count)
+        return [rows[idx] for idx in kept]
 
     def get_video_history_with_meta(
         self,
@@ -3766,14 +4317,13 @@ class Database:
 
         raw_total = len(merged_desc)
         merged_desc.reverse()
-        downsampled = False
+        truncated = limit is not None and raw_total >= limit
         if max_points is not None and max_points > 0 and raw_total > max_points:
             retained = self._downsample_video_history_tuples(merged_desc, max_points=max_points)
-            downsampled = True
+            downsampled = len(retained) < raw_total or truncated
         else:
             retained = merged_desc
-            if limit is not None and raw_total >= limit:
-                downsampled = True
+            downsampled = truncated
 
         # Construct dicts and format ISO timestamps only for the final retained points
         local_tz = datetime.now(timezone.utc).astimezone().tzinfo
@@ -3893,7 +4443,7 @@ class Database:
                 SELECT collected_at_ts, play_count
                 FROM video_online_snapshots
                 WHERE bvid = ? AND play_count IS NOT NULL AND collected_at_ts {op} ?
-                ORDER BY collected_at_ts {order}
+                ORDER BY collected_at_ts {order}, play_count DESC
                 LIMIT 1
                 """,
                 (bvid, target_ts),
@@ -3903,7 +4453,7 @@ class Database:
                 SELECT collected_at_ts, play_count
                 FROM video_pulse_snapshots
                 WHERE bvid = ? AND play_count IS NOT NULL AND collected_at_ts {op} ?
-                ORDER BY collected_at_ts {order}
+                ORDER BY collected_at_ts {order}, play_count DESC
                 LIMIT 1
                 """,
                 (bvid, target_ts),
@@ -3914,7 +4464,11 @@ class Database:
                     cands.append((int(row[0]), max(0, int(row[1]))))
             if not cands:
                 return None
-            return max(cands, key=lambda x: x[0]) if is_pre else min(cands, key=lambda x: x[0])
+            return (
+                max(cands, key=lambda x: (x[0], x[1]))
+                if is_pre
+                else min(cands, key=lambda x: (x[0], -x[1]))
+            )
 
         pre = _pick_bound(True)
         post = _pick_bound(False)
@@ -4405,14 +4959,14 @@ class Database:
             ).fetchone()
             account_name = str(acc_row["account_name"]) if acc_row and acc_row["account_name"] else uid
 
-            min_snap_row = conn.execute(
-                "SELECT MIN(collected_at_ts) FROM account_snapshots WHERE uid = ?",
-                (uid,),
-            ).fetchone()
-            monitoring_started_ts = (
-                int(min_snap_row[0])
-                if min_snap_row and min_snap_row[0] is not None
-                else 0
+            monitoring_started_ts, snap_min_ts, stored_min_ts = (
+                self._read_monitoring_started_ts(conn, uid)
+            )
+            persist_mon_start_ts: Optional[int] = (
+                snap_min_ts
+                if snap_min_ts is not None
+                and (stored_min_ts is None or snap_min_ts < stored_min_ts)
+                else None
             )
 
             target_pub = int(target_row["pubdate"] or 0)
@@ -4444,6 +4998,7 @@ class Database:
                 else 0
             )
             peer_pub_cutoff_ts = max(birth_cutoff_ts, recent_cutoff_ts)
+            peer_pub_max_ts = now_epoch - max(0, int(round(resolved_hours * 3600)) - 900)
             can_use_profiles = resolved_hours <= float(LAUNCH_PROFILE_HORIZON_HOURS)
 
             peer_rows = conn.execute(
@@ -4455,10 +5010,11 @@ class Database:
                 WHERE uid = ?
                   AND bvid != ?
                   AND pubdate >= ?
+                  AND pubdate <= ?
                 ORDER BY pubdate DESC
                 LIMIT ?
                 """,
-                (uid, bvid, peer_pub_cutoff_ts, max(10, int(max_peers) * 2)),
+                (uid, bvid, peer_pub_cutoff_ts, peer_pub_max_ts, max(10, int(max_peers) * 2)),
             ).fetchall()
 
             profile_map: dict[str, dict[str, Any]] = {}
@@ -4533,7 +5089,7 @@ class Database:
                 like_cnt = max(0, int(row["like_count"] or 0))
                 coin_cnt = max(0, int(row["coin_count"] or 0))
                 reply_cnt = max(0, int(row["reply_count"] or 0))
-                like_rate = round(like_cnt * 100.0 / cur_play, 2) if cur_play > 0 else 0.0
+                like_rate = min(100.0, round(like_cnt * 100.0 / cur_play, 2)) if cur_play > 0 else 0.0
 
                 return {
                     "bvid": v_bvid,
@@ -4575,6 +5131,13 @@ class Database:
 
         if new_profiles_to_persist:
             self._persist_launch_profiles(new_profiles_to_persist)
+        if persist_mon_start_ts is not None:
+            try:
+                now_iso = datetime.now(timezone.utc).astimezone().isoformat()
+                with self.connection(_bump_version=False) as wconn:
+                    self._record_monitoring_started_ts(wconn, uid, persist_mon_start_ts, now_iso)
+            except sqlite3.Error:
+                pass
 
         # Adaptive tier thresholds based on mature peers (or all peers if few mature ones)
         mature_plays = sorted(p["final_play"] for p in peers if p["age_hours"] >= 48.0)
@@ -4775,8 +5338,11 @@ class Database:
         """Build fixed-checkpoint [6, 12, 24, 48, 72]h play scatter data vs recent-90-day peers."""
         now_epoch = int(now_ts if now_ts is not None else time.time())
         resolved_peer_days = max(0, int(peer_days))
-        checkpoints = [6, 12, 24, 48, 72]
-        horizon = 72
+        resolved_horizon = max(
+            6, min(LAUNCH_PROFILE_HORIZON_HOURS, int(horizon_hours or LAUNCH_PROFILE_HORIZON_HOURS))
+        )
+        checkpoints = [h for h in (6, 12, 24, 48, 72) if h <= resolved_horizon] or [6]
+        horizon = resolved_horizon
         settle_cutoff = now_epoch - (LAUNCH_PROFILE_HORIZON_HOURS * 3600 + LAUNCH_PROFILE_SETTLE_PAD_SEC)
         new_profiles_to_persist: list[tuple[str, int, dict[str, Any]]] = []
 
@@ -4803,14 +5369,14 @@ class Database:
             ).fetchone()
             account_name = str(acc_row["account_name"]) if acc_row and acc_row["account_name"] else uid
 
-            min_snap_row = conn.execute(
-                "SELECT MIN(collected_at_ts) FROM account_snapshots WHERE uid = ?",
-                (uid,),
-            ).fetchone()
-            monitoring_started_ts = (
-                int(min_snap_row[0])
-                if min_snap_row and min_snap_row[0] is not None
-                else 0
+            monitoring_started_ts, snap_min_ts, stored_min_ts = (
+                self._read_monitoring_started_ts(conn, uid)
+            )
+            persist_mon_start_ts: Optional[int] = (
+                snap_min_ts
+                if snap_min_ts is not None
+                and (stored_min_ts is None or snap_min_ts < stored_min_ts)
+                else None
             )
 
             target_pub = int(target_row["pubdate"] or 0)
@@ -4824,6 +5390,7 @@ class Database:
                 else 0
             )
             peer_pub_cutoff_ts = max(birth_cutoff_ts, recent_cutoff_ts)
+            peer_pub_max_ts = now_epoch - int(5.5 * 3600)
 
             peer_rows = conn.execute(
                 """
@@ -4834,10 +5401,11 @@ class Database:
                 WHERE uid = ?
                   AND bvid != ?
                   AND pubdate >= ?
+                  AND pubdate <= ?
                 ORDER BY pubdate DESC
                 LIMIT ?
                 """,
-                (uid, bvid, peer_pub_cutoff_ts, max(10, int(max_peers) * 2)),
+                (uid, bvid, peer_pub_cutoff_ts, peer_pub_max_ts, max(10, int(max_peers) * 2)),
             ).fetchall()
 
             settled_candidates: list[tuple[str, int]] = []
@@ -4862,7 +5430,11 @@ class Database:
                 if target_pub <= settle_cutoff:
                     t_prof = profile_map.get(bvid)
                     if t_prof is None:
-                        end_ts = target_pub + horizon * 3600 + LAUNCH_PROFILE_SETTLE_PAD_SEC
+                        end_ts = (
+                            target_pub
+                            + LAUNCH_PROFILE_HORIZON_HOURS * 3600
+                            + LAUNCH_PROFILE_SETTLE_PAD_SEC
+                        )
                         t_raw = self._fetch_early_series_tuples(conn, bvid, target_pub, end_ts)
                         t_prof = self._build_launch_profile_from_series(target_pub, t_raw)
                         profile_map[bvid] = t_prof
@@ -4895,7 +5467,11 @@ class Database:
                 if v_pub <= settle_cutoff:
                     p_prof = profile_map.get(v_bvid)
                     if p_prof is None:
-                        end_ts = v_pub + horizon * 3600 + LAUNCH_PROFILE_SETTLE_PAD_SEC
+                        end_ts = (
+                            v_pub
+                            + LAUNCH_PROFILE_HORIZON_HOURS * 3600
+                            + LAUNCH_PROFILE_SETTLE_PAD_SEC
+                        )
                         raw = self._fetch_early_series_tuples(conn, v_bvid, v_pub, end_ts)
                         p_prof = self._build_launch_profile_from_series(v_pub, raw)
                         profile_map[v_bvid] = p_prof
@@ -4924,7 +5500,7 @@ class Database:
                 )
                 final_play = max(cur_play, int(p7d_view)) if p7d_view is not None else cur_play
                 like_cnt = max(0, int(row["like_count"] or 0))
-                like_rate = round(like_cnt * 100.0 / cur_play, 2) if cur_play > 0 else 0.0
+                like_rate = min(100.0, round(like_cnt * 100.0 / cur_play, 2)) if cur_play > 0 else 0.0
                 peer_series.append(
                     {
                         "bvid": v_bvid,
@@ -4944,6 +5520,13 @@ class Database:
 
         if new_profiles_to_persist:
             self._persist_launch_profiles(new_profiles_to_persist)
+        if persist_mon_start_ts is not None:
+            try:
+                now_iso = datetime.now(timezone.utc).astimezone().isoformat()
+                with self.connection(_bump_version=False) as wconn:
+                    self._record_monitoring_started_ts(wconn, uid, persist_mon_start_ts, now_iso)
+            except sqlite3.Error:
+                pass
 
         # Adaptive tier thresholds (hit / mid / low)
         mature_plays = sorted(p["final_play"] for p in peer_series if p["age_hours"] >= 48.0)
@@ -5001,9 +5584,24 @@ class Database:
                 checkpoint_medians[str(h)] = None
 
         target_cur_play = max(0, int(target_row["play_count"] or 0))
+        target_p7d_view, _ = _resolve_video_play_count_7d_view(
+            pubdate=target_pub,
+            play_count=target_cur_play,
+            stored_play_7d=target_row["play_count_7d"],
+            stored_play_7d_ts=int(target_row["play_count_7d_ts"] or 0),
+            stored_locked=int(target_row["play_count_7d_locked"] or 0),
+            now_ts=now_epoch,
+        )
+        target_final_play = (
+            max(target_cur_play, int(target_p7d_view))
+            if target_p7d_view is not None
+            else target_cur_play
+        )
         target_like_cnt = max(0, int(target_row["like_count"] or 0))
         target_like_rate = (
-            round(target_like_cnt * 100.0 / target_cur_play, 2) if target_cur_play > 0 else 0.0
+            min(100.0, round(target_like_cnt * 100.0 / target_cur_play, 2))
+            if target_cur_play > 0
+            else 0.0
         )
 
         return {
@@ -5016,7 +5614,7 @@ class Database:
             "target_pubdate": target_pub,
             "target_age_hours": round(target_age_hours, 1),
             "target_duration": max(0, int(target_row["duration"] or 0)),
-            "target_final_play": target_cur_play,
+            "target_final_play": target_final_play,
             "target_like_rate": target_like_rate,
             "target_has_birth_tracking": target_has_birth
             and (len(target_points) >= 1 or target_live_point is not None),
@@ -5079,6 +5677,14 @@ class Database:
                     is not None
                 )
             if has_expired_acc:
+                now_iso = datetime.now(timezone.utc).astimezone().isoformat()
+                for min_row in conn.execute(
+                    "SELECT uid, MIN(collected_at_ts) AS min_ts FROM account_snapshots GROUP BY uid"
+                ).fetchall():
+                    if min_row["min_ts"] is not None:
+                        self._record_monitoring_started_ts(
+                            conn, str(min_row["uid"]), int(min_row["min_ts"]), now_iso
+                        )
                 cur = conn.execute(
                     """
                     DELETE FROM account_snapshots

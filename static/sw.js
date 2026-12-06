@@ -5,17 +5,18 @@
  * - /api/* and SSE (/api/events): Always bypass SW completely
  */
 
-const CACHE_VERSION = "bilipulse-shell-v20261206a";
-const ASSET_CACHE = "bilipulse-assets-v20261206a";
+const CACHE_VERSION = "bilipulse-shell-v20261207a";
+const ASSET_CACHE = "bilipulse-assets-v20261207a";
 const ALLOWED_CACHES = new Set([CACHE_VERSION, ASSET_CACHE]);
 
 const PRECACHE_URLS = [
-  "/static/tokens-layout.css?v=20261206a",
-  "/static/styles.css?v=20261206a",
-  "/static/app.js?v=20261206a",
-  "/static/cache-store.js?v=20261206a",
-  "/static/charts.js?v=20261206a",
-  "/static/motion.js?v=20261206a",
+  "/static/tokens-layout.css?v=20261207a",
+  "/static/styles.css?v=20261207a",
+  "/static/app.js?v=20261207a",
+  "/static/cache-store.js?v=20261207a",
+  "/static/charts.js?v=20261207a",
+  "/static/motion.js?v=20261207a",
+  "/static/demo-data.js?v=20261207a",
 ];
 
 self.addEventListener("install", (event) => {
@@ -82,12 +83,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // App shell navigation ('/' or '/index.html'): Stale-While-Revalidate
-  if (
-    request.mode === "navigate" ||
-    url.pathname === "/" ||
-    url.pathname === "/index.html"
-  ) {
+  // App shell navigation ('/' or '/index.html' ONLY): Stale-While-Revalidate
+  if (url.pathname === "/" || url.pathname === "/index.html") {
     event.respondWith(
       caches.open(CACHE_VERSION).then(async (cache) => {
         const cacheKey = new Request("/", { credentials: "same-origin" });

@@ -5,7 +5,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.bilibili.client import BilibiliAPIError, BilibiliClient
@@ -526,8 +526,10 @@ async def _fetch_video_batch(
                     else:
                         stat = await client.get_video_stat(bvid)
                     if _is_valid_stat_payload(stat):
+                        raw_play = stat.get("play_count")
                         play_val = max(
-                            0, int(stat.get("play_count", video.get("play_count", 0)))
+                            0,
+                            int(raw_play if raw_play is not None else (video.get("play_count") or 0)),
                         )
                         like_val = max(0, int(stat["like_count"]))
                         coin_val = max(0, int(stat["coin_count"]))
@@ -539,6 +541,7 @@ async def _fetch_video_batch(
                         )
                         tid_val = max(0, int(stat.get("tid") or 0))
                         tid_v2_val = max(0, int(stat.get("tid_v2") or 0))
+                        sync_iso = datetime.now(timezone.utc).astimezone().isoformat()
                         video["play_count"] = max(int(video.get("play_count") or 0), play_val)
                         video["like_count"] = like_val
                         video["coin_count"] = coin_val
@@ -549,7 +552,7 @@ async def _fetch_video_batch(
                         if tid_v2_val > 0:
                             video["tid_v2"] = tid_v2_val
                         video["zone_synced"] = 1
-                        video["stats_synced_at"] = "synced"
+                        video["stats_synced_at"] = sync_iso
                         update_row: dict[str, Any] = {
                             "bvid": bvid,
                             "play_count": video["play_count"],
@@ -560,9 +563,9 @@ async def _fetch_video_batch(
                         }
                         if reply_val is not None:
                             update_row["reply_count"] = reply_val
-                        if isinstance(stat.get("tags"), list):
+                        if isinstance(stat.get("tags"), list) and stat.get("tags_ok", True):
                             update_row["tags"] = stat["tags"]
-                            video["tags_synced_at"] = "synced"
+                            video["tags_synced_at"] = sync_iso
                         stat_updates.append(update_row)
                         view_cids = stat.get("cids")
                         if not _get_video_cids_list(video) and isinstance(view_cids, list) and view_cids:
@@ -643,7 +646,7 @@ async def _fetch_video_batch(
                 "bvid": bvid,
                 "online_count": video_online,
                 "online_raw": online_raw,
-                "play_count": int(video.get("play_count", 0)),
+                "play_count": int(video.get("play_count") or 0),
                 "like_count": int(raw_like or 0) if has_like_stat else None,
             }
 
@@ -769,9 +772,13 @@ class AllVideosOnlineCollector(BaseCollector):
 
         if needs_sync:
             raw_full_ts = ctx.settings.get(f"last_full_video_sync_ts_{ctx.uid}")
-            last_full_sync_ts = int(
-                raw_full_ts if raw_full_ts is not None else (last_sync_ts if rule_matches else 0)
-            )
+            if raw_full_ts is not None and str(raw_full_ts).strip() != "":
+                try:
+                    last_full_sync_ts = int(raw_full_ts)
+                except (ValueError, TypeError):
+                    last_full_sync_ts = last_sync_ts if rule_matches else 0
+            else:
+                last_full_sync_ts = last_sync_ts if rule_matches else 0
             count_decreased = (
                 reported_count > 0
                 and last_reported_count > 0
@@ -803,28 +810,43 @@ class AllVideosOnlineCollector(BaseCollector):
                 ]
                 if await ctx.check_deleted():
                     return
-                if owned_videos:
-                    await asyncio.to_thread(ctx.db.upsert_videos, ctx.uid, owned_videos)
-                if needs_full_sync:
-                    active_bvids = {v["bvid"] for v in owned_videos}
-                    await asyncio.to_thread(
-                        ctx.db.delete_stale_videos, ctx.uid, active_bvids, allow_empty=True
+
+                anomalous_empty = bool(
+                    needs_full_sync
+                    and len(fetched_videos) == 0
+                    and reported_count > 0
+                    and len(cached_videos) > 0
+                )
+                if anomalous_empty:
+                    msg = (
+                        f"视频列表返回为空但账号汇报有 {reported_count} 个投稿"
+                        f"（当前缓存 {len(cached_videos)} 个），跳过清空保护"
                     )
-                sync_now_str = str(int(time.time()))
-                sync_updates: dict[str, Any] = {
-                    f"last_video_sync_ts_{ctx.uid}": sync_now_str,
-                    f"video_sync_rule_{ctx.uid}": VIDEO_SYNC_RULE,
-                }
-                if needs_full_sync:
-                    sync_updates[f"last_full_video_sync_ts_{ctx.uid}"] = sync_now_str
-                if (
-                    "archive_count_reported" in ctx.extra_metrics
-                    or not ctx.settings.get(f"last_archive_count_{ctx.uid}")
-                ):
-                    sync_updates[f"last_archive_count_{ctx.uid}"] = str(reported_count)
-                await asyncio.to_thread(ctx.db.update_settings, sync_updates)
-                ctx.settings.update({k: str(v) for k, v in sync_updates.items()})
-                cached_videos = await asyncio.to_thread(_load_crawl_videos, ctx.db, ctx.uid)
+                    logger.warning("Anomalous empty video list for UID %s: %s", ctx.uid, msg)
+                    ctx.errors.append(msg)
+                else:
+                    if owned_videos:
+                        await asyncio.to_thread(ctx.db.upsert_videos, ctx.uid, owned_videos)
+                    if needs_full_sync:
+                        active_bvids = {v["bvid"] for v in owned_videos}
+                        await asyncio.to_thread(
+                            ctx.db.delete_stale_videos, ctx.uid, active_bvids, allow_empty=True
+                        )
+                    sync_now_str = str(int(time.time()))
+                    sync_updates: dict[str, Any] = {
+                        f"last_video_sync_ts_{ctx.uid}": sync_now_str,
+                        f"video_sync_rule_{ctx.uid}": VIDEO_SYNC_RULE,
+                    }
+                    if needs_full_sync:
+                        sync_updates[f"last_full_video_sync_ts_{ctx.uid}"] = sync_now_str
+                    if (
+                        "archive_count_reported" in ctx.extra_metrics
+                        or not ctx.settings.get(f"last_archive_count_{ctx.uid}")
+                    ):
+                        sync_updates[f"last_archive_count_{ctx.uid}"] = str(reported_count)
+                    await asyncio.to_thread(ctx.db.update_settings, sync_updates)
+                    ctx.settings.update({k: str(v) for k, v in sync_updates.items()})
+                    cached_videos = await asyncio.to_thread(_load_crawl_videos, ctx.db, ctx.uid)
             except Exception as exc:
                 msg = f"同步视频列表失败: {exc}"
                 logger.warning(msg)
@@ -884,7 +906,7 @@ class AllVideosOnlineCollector(BaseCollector):
         ctx.extra_metrics["tiered_polling"] = is_tiered
         ctx.extra_metrics["tier_counts"] = tier_counts
         ctx.extra_metrics["total_video_plays"] = sum(
-            int(v.get("play_count", 0)) for v in cached_videos
+            int(v.get("play_count") or 0) for v in cached_videos
         )
 
         (
@@ -911,7 +933,7 @@ class AllVideosOnlineCollector(BaseCollector):
             await asyncio.to_thread(ctx.db.update_video_stats_batch, stat_updates)
             ctx.extra_metrics["stats_refreshed"] = len(stat_updates)
             ctx.extra_metrics["total_video_plays"] = sum(
-                int(v.get("play_count", 0)) for v in cached_videos
+                int(v.get("play_count") or 0) for v in cached_videos
             )
         if stats_backoff_bvids:
             backoff_until = int(time.time()) + STATS_BACKOFF_SECONDS
@@ -926,16 +948,22 @@ class AllVideosOnlineCollector(BaseCollector):
                 backoff_until_ts=online_backoff_until,
             )
 
-        unpolled_carryover = sum(
-            max(0, int(v.get("last_online_count") or 0))
-            for v in cached_videos
-            if v["bvid"] not in online_set
-        )
-        ctx.video_online_items = succeeded_items
-        ctx.videos_succeeded = len(succeeded_items)
-        ctx.online_viewers_total = (
-            sum(item["online_count"] for item in succeeded_items) + unpolled_carryover
-        )
+        succeeded_bvids = {item["bvid"] for item in succeeded_items}
+        if len(online_set) > 0 and len(succeeded_items) == 0:
+            ctx.video_online_items = []
+            ctx.videos_succeeded = 0
+            ctx.online_viewers_total = None
+        else:
+            carryover = sum(
+                max(0, int(v.get("last_online_count") or 0))
+                for v in cached_videos
+                if v["bvid"] not in succeeded_bvids
+            )
+            ctx.video_online_items = succeeded_items
+            ctx.videos_succeeded = len(succeeded_items)
+            ctx.online_viewers_total = (
+                sum(item["online_count"] for item in succeeded_items) + carryover
+            )
 
 
 class CrawlService:
@@ -1111,13 +1139,21 @@ class CrawlService:
             async with BilibiliClient(cookie=clean_cookie) as client:
                 card = await client.get_account_card(target_uid)
             if card.get("name") or card.get("face"):
-                await asyncio.to_thread(
-                    self.db.update_account_profile,
-                    target_uid,
-                    account_name=card.get("name") or None,
-                    account_face=card.get("face") or None,
-                )
-                self._emit("account_profile", uid=target_uid)
+                def _save_profile_if_exists() -> bool:
+                    if (
+                        self.db.get_account(target_uid) is None
+                        and self.db.get_setting("uid", "").strip() != target_uid
+                    ):
+                        return False
+                    self.db.update_account_profile(
+                        target_uid,
+                        account_name=card.get("name") or None,
+                        account_face=card.get("face") or None,
+                    )
+                    return True
+
+                if await asyncio.to_thread(_save_profile_if_exists):
+                    self._emit("account_profile", uid=target_uid)
         except Exception as exc:
             logger.warning("Failed to prefetch account profile for %s: %s", target_uid, exc)
 
@@ -1138,10 +1174,20 @@ class CrawlService:
             )
             if not target_uid:
                 return {"skipped": True, "reason": "尚未配置 B站 UID"}
-            if wait and uid is not None:
-                acc = await asyncio.to_thread(self.db.get_account, target_uid)
-                if acc is None or not acc.get("enabled"):
-                    return {"skipped": True, "reason": "账号已删除或已暂停"}
+            if uid is not None:
+                if wait:
+                    acc = await asyncio.to_thread(self.db.get_account, target_uid)
+                    if acc is None or not acc.get("enabled"):
+                        return {"skipped": True, "reason": "账号已删除或已暂停"}
+                else:
+                    def _uid_exists() -> bool:
+                        with self.db.read_session():
+                            if self.db.get_account(target_uid) is not None:
+                                return True
+                            return self.db.get_setting("uid", "").strip() == target_uid
+
+                    if not await asyncio.to_thread(_uid_exists):
+                        return {"skipped": True, "reason": "账号不存在"}
             return await self._crawl_single_uid(target_uid, force_sync_videos=force_sync_videos)
 
     async def run_crawl_all(
@@ -1175,7 +1221,18 @@ class CrawlService:
                                 uid,
                             )
                             continue
-                        cookie = await asyncio.to_thread(self.db.get_effective_cookie, uid)
+                        if idx > 0:
+                            def _refresh_turn() -> tuple[str, dict[str, str]]:
+                                with self.db.read_session():
+                                    return (
+                                        self.db.get_effective_cookie(uid),
+                                        self.db.get_all_settings(),
+                                    )
+
+                            cookie, refreshed_settings = await asyncio.to_thread(_refresh_turn)
+                            self._active_batch_settings = refreshed_settings
+                        else:
+                            cookie = await asyncio.to_thread(self.db.get_effective_cookie, uid)
                         client = client_pool.get(cookie)
                         if client is None:
                             client = await stack.enter_async_context(BilibiliClient(cookie=cookie))
@@ -1257,17 +1314,25 @@ class CrawlService:
 
             stats_candidates_by_uid: list[tuple[str, list[str]]] = []
             if stats_budget > 0:
-                for uid, polled_videos in allocated_online.items():
-                    if not polled_videos:
-                        continue
+                for acc in accounts:
+                    uid = acc["uid"]
                     cached_videos = videos_by_uid.get(uid) or []
+                    if not cached_videos:
+                        continue
+                    polled_videos = allocated_online.get(uid) or []
                     fast_bvids = {v["bvid"] for v in polled_videos}
+                    uid_tags_window = (
+                        get_active_campaign_window(int(now_ts))
+                        if is_earnings_owner_uid(uid)
+                        else None
+                    )
                     cand_stats = select_stats_refresh_bvids(
                         cached_videos,
                         fast_bvids,
                         now_ts,
                         quota=stats_budget,
                         tiers_filter={TIER_FAST},
+                        require_tags_window=uid_tags_window,
                     )
                     if cand_stats:
                         stats_candidates_by_uid.append((uid, cand_stats))
@@ -1289,7 +1354,8 @@ class CrawlService:
 
                         uid = acc["uid"]
                         polled_videos = allocated_online.get(uid) or []
-                        if not polled_videos:
+                        stats_bvids = allocated_stats.get(uid) or []
+                        if not polled_videos and not stats_bvids:
                             continue
 
                         if not await self._is_uid_still_enabled(uid):
@@ -1300,8 +1366,22 @@ class CrawlService:
                             continue
 
                         fast_bvids = {v["bvid"] for v in polled_videos}
-                        stats_bvids = allocated_stats.get(uid) or []
                         stat_set = set(stats_bvids)
+                        uid_tags_window = (
+                            get_active_campaign_window(int(now_ts))
+                            if is_earnings_owner_uid(uid)
+                            else None
+                        )
+                        tags_target_bvids: Optional[set[str]] = None
+                        if uid_tags_window is not None and stat_set:
+                            tags_target_bvids = {
+                                v["bvid"]
+                                for v in cached_videos
+                                if v["bvid"] in stat_set
+                                and uid_tags_window[0]
+                                <= int(v.get("pubdate") or 0)
+                                <= uid_tags_window[1]
+                            }
                         by_bvid = {v["bvid"]: v for v in cached_videos}
                         work_videos: list[dict[str, Any]] = list(polled_videos)
                         for bvid in stats_bvids:
@@ -1331,6 +1411,7 @@ class CrawlService:
                             stat_set=stat_set,
                             delay_sec=delay_sec,
                             abort_412=global_abort,
+                            tags_target_bvids=tags_target_bvids,
                         )
 
                         if was_monitored and await asyncio.to_thread(self.db.get_account, uid) is None:
