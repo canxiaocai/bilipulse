@@ -6068,5 +6068,257 @@ def test_dashboard_covering_index_seek_daily_changes_and_api_caches(tmp_path: Pa
         assert chart_calls == 4
 
 
+def test_online_404_self_heal_cid_refresh_short_backoff_and_stats_recovery(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    from app.bilibili.collectors import (
+        ONLINE_BACKOFF_SECONDS,
+        ONLINE_TRANSIENT_BACKOFF_SECONDS,
+    )
+
+    db = Database(db_path=tmp_path / "online_404_heal.db")
+    uid = "9009001"
+    now_dt = datetime.now(timezone.utc).astimezone()
+    now_ts = int(now_dt.timestamp())
+    stale_iso = (now_dt - timedelta(minutes=10)).isoformat()
+
+    db.create_account(uid, enabled=True, set_active=True)
+    db.update_settings(
+        {
+            "interval_minutes": "5",
+            "request_delay_ms": "50",
+            f"last_video_sync_ts_{uid}": str(now_ts),
+            f"video_sync_rule_{uid}": VIDEO_SYNC_RULE,
+        }
+    )
+
+    # 1) Transient -404 on same CID heals immediately when pagelist confirms CID & retry succeeds
+    # 2) Replaced CID heals immediately when pagelist returns new CID
+    db.upsert_videos(
+        uid,
+        [
+            {
+                "bvid": "BV_transient",
+                "aid": 9001,
+                "title": "Transient Glitch",
+                "pubdate": now_ts - 1800,
+                "play_count": 200,
+                "like_count": 30,
+                "coin_count": 5,
+                "cids": [{"cid": 11101, "page": 1, "part": "P1"}],
+            },
+            {
+                "bvid": "BV_reencoded",
+                "aid": 9002,
+                "title": "Reencoded Video",
+                "pubdate": now_ts - 1800,
+                "play_count": 300,
+                "like_count": 40,
+                "coin_count": 6,
+                "cids": [{"cid": 22201, "page": 1, "part": "Old P1"}],
+            },
+        ],
+        now_ts=now_ts - 600,
+    )
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE videos SET last_checked_at = ?, stats_synced_at = ? WHERE uid = ?",
+            (stale_iso, now_dt.isoformat(), uid),
+        )
+
+    transient_attempts = 0
+    reencoded_cids_tried: list[int] = []
+
+    def make_heal_client(cookie: str = "", **kwargs):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.__aexit__.return_value = None
+        client.get_relation_stat.return_value = {"follower": 500, "following": 2}
+        client.get_account_card.return_value = {
+            "name": "HealUP",
+            "face": "",
+            "follower": 500,
+            "archive_count": 2,
+        }
+
+        async def fake_cids(bvid: str):
+            if bvid == "BV_transient":
+                return [{"cid": 11101, "page": 1, "part": "P1"}]
+            return [{"cid": 22299, "page": 1, "part": "New P1"}]
+
+        async def fake_online(bvid: str, cid: int):
+            nonlocal transient_attempts
+            if bvid == "BV_transient":
+                transient_attempts += 1
+                if transient_attempts == 1:
+                    raise BilibiliAPIError("online/total error -404: 啥都木有", code=-404)
+                return (6, "6")  # adjusted -> 5
+            reencoded_cids_tried.append(cid)
+            if cid == 22201:
+                raise BilibiliAPIError("online/total error -404: 啥都木有", code=-404)
+            return (9, "9")  # adjusted -> 8
+
+        client.get_video_cids.side_effect = fake_cids
+        client.get_video_online_total.side_effect = fake_online
+        return client
+
+    svc = CrawlService(db)
+    with patch("app.bilibili.collectors.BilibiliClient", side_effect=make_heal_client):
+        with patch("app.bilibili.collectors.asyncio.sleep", new=AsyncMock()):
+            res_heal = asyncio.run(svc.run_crawl(uid=uid, force_sync_videos=False))
+
+    assert res_heal["status"] == "success"
+    assert res_heal["videos_succeeded"] == 2
+    assert res_heal["online_viewers_total"] == 13
+    assert transient_attempts == 2
+    assert reencoded_cids_tried == [22201, 22299]
+
+    vids_healed = {v["bvid"]: v for v in db.get_videos(uid)}
+    assert vids_healed["BV_transient"]["online_backoff_until_ts"] == 0
+    assert vids_healed["BV_transient"]["last_online_count"] == 5
+    assert vids_healed["BV_reencoded"]["online_backoff_until_ts"] == 0
+    assert vids_healed["BV_reencoded"]["last_online_count"] == 8
+    assert vids_healed["BV_reencoded"]["cids"][0]["cid"] == 22299
+
+    # 3) Persistent -404 on a newly published video uses SHORT backoff (10m, non-freezing) first,
+    #    recovers automatically when /view shows growing plays/likes, and escalates to 24h if it fails again.
+    db.upsert_videos(
+        uid,
+        [
+            {
+                "bvid": "BV_short_backoff",
+                "aid": 9003,
+                "title": "Short Backoff Recent",
+                "pubdate": now_ts - 900,
+                "play_count": 238,
+                "like_count": 54,
+                "coin_count": 8,
+                "cids": [{"cid": 33301, "page": 1, "part": "P1"}],
+            },
+            {
+                "bvid": "BV_truly_gone",
+                "aid": 9004,
+                "title": "Deleted Video",
+                "pubdate": now_ts - 900,
+                "play_count": 50,
+                "like_count": 2,
+                "coin_count": 0,
+                "cids": [{"cid": 44401, "page": 1, "part": "P1"}],
+            },
+        ],
+        now_ts=now_ts - 600,
+    )
+    with db.connection() as conn:
+        conn.execute(
+            """
+            UPDATE videos
+            SET last_checked_at = ?, stats_synced_at = ?, hot_until_ts = ?, fast_until_ts = ?, zero_online_streak = 0
+            WHERE bvid IN ('BV_short_backoff', 'BV_truly_gone')
+            """,
+            (stale_iso, stale_iso, now_ts + 3600, now_ts + 3600),
+        )
+        # Keep the two already-healed videos fresh so only the two new test videos are polled
+        conn.execute(
+            "UPDATE videos SET last_checked_at = ?, stats_synced_at = ? WHERE bvid IN ('BV_transient', 'BV_reencoded')",
+            (now_dt.isoformat(), now_dt.isoformat()),
+        )
+
+    def make_backoff_client(cookie: str = "", **kwargs):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.__aexit__.return_value = None
+        client.get_relation_stat.return_value = {"follower": 500, "following": 2}
+        client.get_account_card.return_value = {
+            "name": "HealUP",
+            "face": "",
+            "follower": 500,
+            "archive_count": 4,
+        }
+
+        async def fake_stat(bvid: str):
+            if bvid == "BV_truly_gone":
+                raise BilibiliAPIError("web-interface/view error 62002: 稿件不可见", code=62002)
+            return {
+                "play_count": 238,
+                "like_count": 54,
+                "coin_count": 8,
+                "cids": [{"cid": 33301, "page": 1, "part": "P1"}],
+            }
+
+        async def fake_cids(bvid: str):
+            if bvid == "BV_truly_gone":
+                raise BilibiliAPIError("pagelist error -404", code=-404)
+            return [{"cid": 33301, "page": 1, "part": "P1"}]
+
+        async def fake_online(bvid: str, cid: int):
+            raise BilibiliAPIError(f"online/total error -404 for {bvid}/{cid}: 啥都木有", code=-404)
+
+        client.get_video_stat.side_effect = fake_stat
+        client.get_video_cids.side_effect = fake_cids
+        client.get_video_online_total.side_effect = fake_online
+        return client
+
+    with patch("app.bilibili.collectors.BilibiliClient", side_effect=make_backoff_client):
+        with patch("app.bilibili.collectors.asyncio.sleep", new=AsyncMock()):
+            asyncio.run(svc.run_crawl(uid=uid, force_sync_videos=False))
+
+    vids_after = {v["bvid"]: v for v in db.get_videos(uid)}
+    short_v = vids_after["BV_short_backoff"]
+    gone_v = vids_after["BV_truly_gone"]
+
+    # BV_short_backoff gets short ~10m backoff and preserves hot/fast windows & streak
+    short_delta = short_v["online_backoff_until_ts"] - now_ts
+    assert 60 <= short_delta <= ONLINE_TRANSIENT_BACKOFF_SECONDS + 30
+    assert short_v["zero_online_streak"] == 0
+    assert short_v["fast_until_ts"] > now_ts
+
+    # BV_truly_gone (both /view 62002 and online -404) gets full 24h backoff and freeze
+    gone_delta = gone_v["online_backoff_until_ts"] - now_ts
+    assert gone_delta >= ONLINE_BACKOFF_SECONDS - 30
+    assert gone_v["zero_online_streak"] >= 6
+    assert gone_v["fast_until_ts"] == 0
+
+    # Growing stats on BV_short_backoff automatically clears online_backoff_until_ts
+    db.update_video_stats_batch(
+        [{"bvid": "BV_short_backoff", "play_count": 387, "like_count": 74, "coin_count": 9}]
+    )
+    short_after_growth = {v["bvid"]: v for v in db.get_videos(uid)}["BV_short_backoff"]
+    assert short_after_growth["online_backoff_until_ts"] == 0
+
+    # upsert_videos with play growth also clears online_backoff_until_ts
+    db.set_video_online_backoff_batch(
+        ["BV_short_backoff"], backoff_until_ts=now_ts + 600, freeze=False
+    )
+    db.upsert_videos(
+        uid,
+        [{"bvid": "BV_short_backoff", "aid": 9003, "title": "Short Backoff Recent", "play_count": 420}],
+    )
+    assert {v["bvid"]: v for v in db.get_videos(uid)}["BV_short_backoff"]["online_backoff_until_ts"] == 0
+
+    # Updating CIDs to a different CID also clears online_backoff_until_ts
+    db.set_video_online_backoff_batch(
+        ["BV_short_backoff"], backoff_until_ts=now_ts + 600, freeze=False
+    )
+    db.update_video_cids("BV_short_backoff", [{"cid": 33302, "page": 1, "part": "Updated"}])
+    assert {v["bvid"]: v for v in db.get_videos(uid)}["BV_short_backoff"]["online_backoff_until_ts"] == 0
+
+    # Escalation: if short backoff just expired and online/total returns -404 again, escalate to 24h
+    with db.connection() as conn:
+        conn.execute(
+            """
+            UPDATE videos
+            SET online_backoff_until_ts = ?, last_checked_at = ?, stats_synced_at = ?
+            WHERE bvid = 'BV_short_backoff'
+            """,
+            (now_ts - 60, stale_iso, now_dt.isoformat()),
+        )
+    with patch("app.bilibili.collectors.BilibiliClient", side_effect=make_backoff_client):
+        with patch("app.bilibili.collectors.asyncio.sleep", new=AsyncMock()):
+            asyncio.run(svc.run_crawl(uid=uid, force_sync_videos=False))
+    escalated_v = {v["bvid"]: v for v in db.get_videos(uid)}["BV_short_backoff"]
+    assert escalated_v["online_backoff_until_ts"] - now_ts >= ONLINE_BACKOFF_SECONDS - 30
+    assert escalated_v["zero_online_streak"] >= 6
+
+
+
 
 

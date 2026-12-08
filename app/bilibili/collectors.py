@@ -66,6 +66,8 @@ STATS_BACKOFF_ERROR_CODES = frozenset({-404, 62002, 62004, 62012, -403})
 ONLINE_BACKOFF_ERROR_CODES = frozenset({-404, 62002, 62004, 62012})
 STATS_BACKOFF_SECONDS = 24 * 3600
 ONLINE_BACKOFF_SECONDS = 24 * 3600
+ONLINE_TRANSIENT_BACKOFF_SECONDS = 10 * 60
+ONLINE_BACKOFF_ESCALATION_WINDOW_SEC = 2 * 3600
 
 # Budgets & sync intervals
 TIERED_VIDEO_THRESHOLD = 80
@@ -76,6 +78,117 @@ STATS_REFRESH_QUOTA = 30
 FAST_PULSE_MAX_VIDEOS = 100
 FAST_PULSE_STATS_QUOTA = 24
 FULL_VIDEO_SYNC_INTERVAL_SEC = 6 * 3600
+
+
+def _normalize_cids_payload(raw: Any) -> list[dict[str, Any]]:
+    """Return validated CID part dicts when raw is a non-empty list of valid part mappings."""
+    if not isinstance(raw, list) or not raw:
+        return []
+    result: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        raw_cid = item.get("cid")
+        if isinstance(raw_cid, bool) or raw_cid is None:
+            continue
+        try:
+            cid_val = int(raw_cid)
+        except (ValueError, TypeError):
+            continue
+        if cid_val <= 0:
+            continue
+        raw_page = item.get("page")
+        try:
+            page_val = int(raw_page) if raw_page is not None and not isinstance(raw_page, bool) else idx + 1
+        except (ValueError, TypeError):
+            page_val = idx + 1
+        result.append(
+            {
+                "cid": cid_val,
+                "page": page_val if page_val > 0 else idx + 1,
+                "part": str(item.get("part") or ""),
+            }
+        )
+    return result
+
+
+def _cid_ids(cids: list[dict[str, Any]]) -> list[int]:
+    """Extract ordered positive integer CIDs from a normalized part list."""
+    ids: list[int] = []
+    for part in cids:
+        if not isinstance(part, dict):
+            continue
+        raw_cid = part.get("cid")
+        if isinstance(raw_cid, bool) or raw_cid is None:
+            continue
+        try:
+            cid_val = int(raw_cid)
+        except (ValueError, TypeError):
+            continue
+        if cid_val > 0:
+            ids.append(cid_val)
+    return ids
+
+
+def _choose_online_backoff_policy(
+    video: dict[str, Any],
+    *,
+    now_ts: float,
+    stat_refreshed_ok: bool,
+    stat_hit_missing: bool,
+    pagelist_alive: bool,
+) -> tuple[int, bool]:
+    """Choose (backoff_seconds, freeze) for a video whose online/total returned a missing code."""
+    if stat_hit_missing:
+        return (ONLINE_BACKOFF_SECONDS, True)
+
+    pubdate = int(video.get("pubdate") or 0)
+    is_recent = pubdate > 0 and (now_ts - pubdate) <= ACTIVE_NEW_PUB_WINDOW_SEC
+    prev_backoff_ts = int(video.get("online_backoff_until_ts") or 0)
+    recently_backed_off = (
+        0 < prev_backoff_ts <= now_ts
+        and (now_ts - prev_backoff_ts) <= ONLINE_BACKOFF_ESCALATION_WINDOW_SEC
+    )
+    if not recently_backed_off and (is_recent or stat_refreshed_ok or pagelist_alive):
+        return (ONLINE_TRANSIENT_BACKOFF_SECONDS, False)
+    return (ONLINE_BACKOFF_SECONDS, True)
+
+
+async def _persist_online_backoffs(
+    db: Database,
+    backoff_entries: dict[str, tuple[int, bool]],
+    *,
+    now_ts: Optional[int] = None,
+) -> None:
+    """Persist online backoff entries grouped by (duration_sec, freeze)."""
+    if not backoff_entries:
+        return
+    base_ts = int(now_ts if now_ts is not None else time.time())
+    grouped: dict[tuple[int, bool], list[str]] = {}
+    for bvid, (duration_sec, freeze) in backoff_entries.items():
+        grouped.setdefault((int(duration_sec), bool(freeze)), []).append(bvid)
+    for (duration_sec, freeze), bvids in grouped.items():
+        until_ts = base_ts + max(60, duration_sec)
+        if freeze:
+            await asyncio.to_thread(
+                db.set_video_online_backoff_batch,
+                bvids,
+                backoff_until_ts=until_ts,
+            )
+        else:
+            try:
+                await asyncio.to_thread(
+                    db.set_video_online_backoff_batch,
+                    bvids,
+                    backoff_until_ts=until_ts,
+                    freeze=False,
+                )
+            except TypeError:
+                await asyncio.to_thread(
+                    db.set_video_online_backoff_batch,
+                    bvids,
+                    backoff_until_ts=until_ts,
+                )
 
 
 def _get_video_cids_list(video: dict[str, Any]) -> list[dict[str, Any]]:
@@ -491,19 +604,19 @@ async def _fetch_video_batch(
     list[dict[str, Any]],
     list[dict[str, Any]],
     list[str],
-    list[str],
+    dict[str, tuple[int, bool]],
     list[str],
     bool,
 ]:
     """Fetch stats (/view) and real-time online counts for a batch of videos with concurrency control."""
     if not work_videos:
-        return [], [], [], [], [], False
+        return [], [], [], {}, [], False
 
     semaphore = asyncio.Semaphore(4)
     local_abort = abort_412 if abort_412 is not None else asyncio.Event()
     stat_updates: list[dict[str, Any]] = []
     stats_backoff_bvids: list[str] = []
-    online_backoff_bvids: list[str] = []
+    online_backoff_entries: dict[str, tuple[int, bool]] = {}
     errors: list[str] = []
 
     async def fetch_single_video(video: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -513,6 +626,8 @@ async def _fetch_video_batch(
             if local_abort.is_set():
                 return None
             bvid = video["bvid"]
+            stat_refreshed_ok = False
+            stat_hit_missing = False
 
             if bvid in stat_set:
                 try:
@@ -526,6 +641,7 @@ async def _fetch_video_batch(
                     else:
                         stat = await client.get_video_stat(bvid)
                     if _is_valid_stat_payload(stat):
+                        stat_refreshed_ok = True
                         raw_play = stat.get("play_count")
                         play_val = max(
                             0,
@@ -567,8 +683,8 @@ async def _fetch_video_batch(
                             update_row["tags"] = stat["tags"]
                             video["tags_synced_at"] = sync_iso
                         stat_updates.append(update_row)
-                        view_cids = stat.get("cids")
-                        if not _get_video_cids_list(video) and isinstance(view_cids, list) and view_cids:
+                        view_cids = _normalize_cids_payload(stat.get("cids"))
+                        if view_cids and _cid_ids(view_cids) != _cid_ids(_get_video_cids_list(video)):
                             video["cids"] = view_cids
                             await asyncio.to_thread(db.update_video_cids, bvid, view_cids)
                         await asyncio.sleep(delay_sec)
@@ -578,6 +694,7 @@ async def _fetch_video_batch(
                         local_abort.set()
                         return None
                     if exc.code in STATS_BACKOFF_ERROR_CODES:
+                        stat_hit_missing = True
                         stats_backoff_bvids.append(bvid)
                 except Exception as exc:
                     errors.append(f"{bvid} 获取点赞投币失败: {exc}")
@@ -586,10 +703,15 @@ async def _fetch_video_batch(
                 return None
 
             cids = _get_video_cids_list(video)
+            cids_fetched_via_pagelist = False
+            pagelist_alive = False
             if not cids:
+                cids_fetched_via_pagelist = True
                 try:
-                    cids = await client.get_video_cids(bvid)
+                    raw_cids = await client.get_video_cids(bvid)
+                    cids = _normalize_cids_payload(raw_cids)
                     if cids:
+                        pagelist_alive = True
                         video["cids"] = cids
                         await asyncio.to_thread(db.update_video_cids, bvid, cids)
                     await asyncio.sleep(delay_sec)
@@ -598,7 +720,13 @@ async def _fetch_video_batch(
                     if exc.code == 412:
                         local_abort.set()
                     elif exc.code in ONLINE_BACKOFF_ERROR_CODES:
-                        online_backoff_bvids.append(bvid)
+                        online_backoff_entries[bvid] = _choose_online_backoff_policy(
+                            video,
+                            now_ts=time.time(),
+                            stat_refreshed_ok=stat_refreshed_ok,
+                            stat_hit_missing=stat_hit_missing,
+                            pagelist_alive=False,
+                        )
                     return None
                 except Exception as exc:
                     errors.append(f"{bvid} 获取CID失败: {exc}")
@@ -613,30 +741,102 @@ async def _fetch_video_batch(
             video_online: Optional[int] = None
             online_raw = ""
             hit_missing_code = False
+            part_errors: list[str] = []
+            tried_cids: set[int] = set()
             for part in cids:
                 if local_abort.is_set():
                     return None
+                cid_val = int(part["cid"])
+                tried_cids.add(cid_val)
                 try:
-                    count, raw = await client.get_video_online_total(bvid, int(part["cid"]))
+                    count, raw = await client.get_video_online_total(bvid, cid_val)
                     video_online = adjust_online_count(count)
                     online_raw = raw
                     await asyncio.sleep(delay_sec)
                     break
                 except BilibiliAPIError as exc:
-                    errors.append(f"{bvid}(cid={part['cid']}) 在线人数失败: {exc}")
+                    part_errors.append(f"{bvid}(cid={cid_val}) 在线人数失败: {exc}")
                     if exc.code == 412:
+                        errors.extend(part_errors)
                         local_abort.set()
                         return None
                     if exc.code in ONLINE_BACKOFF_ERROR_CODES:
                         hit_missing_code = True
                     continue
                 except Exception as exc:
-                    errors.append(f"{bvid}(cid={part['cid']}) 在线人数失败: {exc}")
+                    part_errors.append(f"{bvid}(cid={cid_val}) 在线人数失败: {exc}")
                     continue
+
+            if (
+                video_online is None
+                and hit_missing_code
+                and not local_abort.is_set()
+                and not cids_fetched_via_pagelist
+                and hasattr(client, "get_video_cids")
+            ):
+                # Bilibili /x/player/online/total occasionally returns transient -404 on
+                # newly published / re-encoded videos or stale cached CIDs. Re-check pagelist
+                # before backing off so CID replacements and transient glitches self-heal.
+                try:
+                    refreshed_raw = await client.get_video_cids(bvid)
+                    refreshed_cids = _normalize_cids_payload(refreshed_raw)
+                except BilibiliAPIError as exc:
+                    if exc.code == 412:
+                        errors.extend(part_errors)
+                        errors.append(f"{bvid} 刷新CID失败: {exc}")
+                        local_abort.set()
+                        return None
+                    refreshed_cids = []
+                except Exception:
+                    refreshed_cids = []
+
+                if refreshed_cids:
+                    pagelist_alive = True
+                    if _cid_ids(refreshed_cids) != _cid_ids(cids):
+                        video["cids"] = refreshed_cids
+                        await asyncio.to_thread(db.update_video_cids, bvid, refreshed_cids)
+                    retry_parts = [
+                        part for part in refreshed_cids if int(part["cid"]) not in tried_cids
+                    ]
+                    if not retry_parts:
+                        retry_parts = refreshed_cids[:1]
+                    await asyncio.sleep(delay_sec)
+                    for part in retry_parts:
+                        if local_abort.is_set():
+                            return None
+                        cid_val = int(part["cid"])
+                        try:
+                            count, raw = await client.get_video_online_total(bvid, cid_val)
+                            video_online = adjust_online_count(count)
+                            online_raw = raw
+                            part_errors.clear()
+                            await asyncio.sleep(delay_sec)
+                            break
+                        except BilibiliAPIError as exc:
+                            part_errors.append(f"{bvid}(cid={cid_val}) 在线人数重试失败: {exc}")
+                            if exc.code == 412:
+                                errors.extend(part_errors)
+                                local_abort.set()
+                                return None
+                            if exc.code in ONLINE_BACKOFF_ERROR_CODES:
+                                hit_missing_code = True
+                            continue
+                        except Exception as exc:
+                            part_errors.append(f"{bvid}(cid={cid_val}) 在线人数重试失败: {exc}")
+                            continue
+
+            if part_errors:
+                errors.extend(part_errors)
 
             if video_online is None:
                 if hit_missing_code:
-                    online_backoff_bvids.append(bvid)
+                    online_backoff_entries[bvid] = _choose_online_backoff_policy(
+                        video,
+                        now_ts=time.time(),
+                        stat_refreshed_ok=stat_refreshed_ok,
+                        stat_hit_missing=stat_hit_missing,
+                        pagelist_alive=pagelist_alive,
+                    )
                 return None
             raw_like = video.get("like_count")
             has_like_stat = bool(video.get("stats_synced_at")) or (
@@ -656,7 +856,7 @@ async def _fetch_video_batch(
         succeeded_items,
         stat_updates,
         stats_backoff_bvids,
-        online_backoff_bvids,
+        online_backoff_entries,
         errors,
         local_abort.is_set(),
     )
@@ -941,12 +1141,7 @@ class AllVideosOnlineCollector(BaseCollector):
                 ctx.db.set_video_stats_backoff_batch, stats_backoff_bvids, backoff_until
             )
         if online_backoff_bvids:
-            online_backoff_until = int(time.time()) + ONLINE_BACKOFF_SECONDS
-            await asyncio.to_thread(
-                ctx.db.set_video_online_backoff_batch,
-                online_backoff_bvids,
-                backoff_until_ts=online_backoff_until,
-            )
+            await _persist_online_backoffs(ctx.db, online_backoff_bvids)
 
         succeeded_bvids = {item["bvid"] for item in succeeded_items}
         if len(online_set) > 0 and len(succeeded_items) == 0:
@@ -1431,12 +1626,7 @@ class CrawlService:
                                 backoff_until,
                             )
                         if online_backoff_bvids:
-                            online_backoff_until = int(time.time()) + ONLINE_BACKOFF_SECONDS
-                            await asyncio.to_thread(
-                                self.db.set_video_online_backoff_batch,
-                                online_backoff_bvids,
-                                backoff_until_ts=online_backoff_until,
-                            )
+                            await _persist_online_backoffs(self.db, online_backoff_bvids)
                         if succeeded_items:
                             await asyncio.to_thread(
                                 self.db.insert_video_pulse, uid, succeeded_items

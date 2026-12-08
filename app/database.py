@@ -2562,6 +2562,10 @@ class Database:
                     play_rate_per_hour=excluded.play_rate_per_hour,
                     play_rate_base_play=excluded.play_rate_base_play,
                     last_play_ts=excluded.last_play_ts,
+                    online_backoff_until_ts=CASE
+                        WHEN excluded.play_count > videos.play_count THEN 0
+                        ELSE videos.online_backoff_until_ts
+                    END,
                     updated_at=excluded.updated_at
                 """,
                 params,
@@ -2603,8 +2607,8 @@ class Database:
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
                     f"""
-                    SELECT bvid, uid, pubdate, play_count, play_rate_base_play,
-                           last_play_ts, play_rate_per_hour,
+                    SELECT bvid, uid, pubdate, play_count, like_count, coin_count,
+                           play_rate_base_play, last_play_ts, play_rate_per_hour,
                            fast_until_ts, hot_until_ts, zero_online_streak,
                            play_count_7d, play_count_7d_ts, play_count_7d_locked
                     FROM videos WHERE bvid IN ({placeholders})
@@ -2621,8 +2625,14 @@ class Database:
             for item in items:
                 bvid = item["bvid"]
                 incoming_play = max(0, int(item["play_count"]))
+                new_like = max(0, int(item["like_count"]))
+                new_coin = max(0, int(item["coin_count"]))
                 existing = existing_map.get(bvid)
+                metrics_grew = False
                 if existing is not None:
+                    prev_play = int(existing["play_count"] or 0)
+                    prev_like = int(existing["like_count"] or 0)
+                    prev_coin = int(existing["coin_count"] or 0)
                     (
                         eff_play,
                         play_rate,
@@ -2632,7 +2642,7 @@ class Database:
                         zero_streak,
                         play_base,
                     ) = _compute_play_rate_update(
-                        old_play=int(existing["play_count"] or 0),
+                        old_play=prev_play,
                         new_play=incoming_play,
                         old_play_ts=int(existing["last_play_ts"] or 0),
                         now_ts=effective_now_ts,
@@ -2641,6 +2651,11 @@ class Database:
                         old_hot_until=int(existing["hot_until_ts"] or 0),
                         old_zero_streak=int(existing["zero_online_streak"] or 0),
                         old_base_play=existing.get("play_rate_base_play"),
+                    )
+                    metrics_grew = (
+                        eff_play > prev_play
+                        or new_like > prev_like
+                        or new_coin > prev_coin
                     )
                     play_7d, play_7d_ts, play_7d_locked = _compute_play_count_7d_update(
                         pubdate=int(existing["pubdate"] or 0),
@@ -2653,6 +2668,8 @@ class Database:
                     # Keep in-memory state current for intra-batch duplicate bvids
                     prev_locked = int(existing["play_count_7d_locked"] or 0)
                     existing["play_count"] = eff_play
+                    existing["like_count"] = new_like
+                    existing["coin_count"] = new_coin
                     existing["play_rate_base_play"] = play_base
                     existing["last_play_ts"] = play_ts
                     existing["play_rate_per_hour"] = play_rate
@@ -2695,8 +2712,8 @@ class Database:
                         play_7d,
                         play_7d_ts,
                         play_7d_locked,
-                        max(0, int(item["like_count"])),
-                        max(0, int(item["coin_count"])),
+                        new_like,
+                        new_coin,
                         1 if has_reply else 0,
                         reply_val,
                         1 if has_tags else 0,
@@ -2710,6 +2727,7 @@ class Database:
                         now,
                         eff_play,
                         0,
+                        1 if metrics_grew else 0,
                         play_rate,
                         play_base,
                         play_ts,
@@ -2745,6 +2763,10 @@ class Database:
                     stats_synced_at = ?,
                     stats_play_count = ?,
                     stats_backoff_until_ts = ?,
+                    online_backoff_until_ts = CASE
+                        WHEN ? = 1 THEN 0
+                        ELSE online_backoff_until_ts
+                    END,
                     play_rate_per_hour = ?,
                     play_rate_base_play = ?,
                     last_play_ts = ?,
@@ -2791,6 +2813,8 @@ class Database:
         bvids: list[str],
         checked_at: Optional[datetime] = None,
         backoff_until_ts: Optional[int] = None,
+        *,
+        freeze: bool = True,
     ) -> None:
         """Back off missing/unavailable videos so they stop failing online polls and clear stale viewers."""
         if not bvids:
@@ -2814,21 +2838,35 @@ class Database:
                 ).fetchall():
                     if row["uid"]:
                         affected_uids.add(str(row["uid"]).strip())
-            conn.executemany(
-                """
-                UPDATE videos
-                SET last_checked_at = ?,
-                    last_online_count = 0,
-                    last_online_raw = '',
-                    zero_online_streak = MAX(zero_online_streak, 6),
-                    hot_until_ts = 0,
-                    fast_until_ts = 0,
-                    online_backoff_until_ts = MAX(online_backoff_until_ts, ?),
-                    updated_at = ?
-                WHERE bvid = ?
-                """,
-                [(checked_iso, effective_backoff_until, checked_iso, bvid) for bvid in unique_bvids],
-            )
+            if freeze:
+                conn.executemany(
+                    """
+                    UPDATE videos
+                    SET last_checked_at = ?,
+                        last_online_count = 0,
+                        last_online_raw = '',
+                        zero_online_streak = MAX(zero_online_streak, 6),
+                        hot_until_ts = 0,
+                        fast_until_ts = 0,
+                        online_backoff_until_ts = MAX(online_backoff_until_ts, ?),
+                        updated_at = ?
+                    WHERE bvid = ?
+                    """,
+                    [(checked_iso, effective_backoff_until, checked_iso, bvid) for bvid in unique_bvids],
+                )
+            else:
+                conn.executemany(
+                    """
+                    UPDATE videos
+                    SET last_checked_at = ?,
+                        last_online_count = 0,
+                        last_online_raw = '',
+                        online_backoff_until_ts = MAX(online_backoff_until_ts, ?),
+                        updated_at = ?
+                    WHERE bvid = ?
+                    """,
+                    [(checked_iso, effective_backoff_until, checked_iso, bvid) for bvid in unique_bvids],
+                )
         self._mark_bvids_dirty(unique_bvids, uids=affected_uids)
 
     def delete_stale_videos(
@@ -3222,15 +3260,34 @@ class Database:
 
     def update_video_cids(self, bvid: str, cids: list[dict[str, Any]]) -> None:
         now = datetime.now(timezone.utc).astimezone().isoformat()
+        new_cids_json = json.dumps(cids, ensure_ascii=False)
         uid_val: Optional[str] = None
         with self.connection(_scoped=True) as conn:
-            row = conn.execute("SELECT uid FROM videos WHERE bvid = ?", (bvid,)).fetchone()
-            if row is not None and row["uid"]:
-                uid_val = str(row["uid"]).strip()
-            conn.execute(
-                "UPDATE videos SET cids_json = ?, updated_at = ? WHERE bvid = ?",
-                (json.dumps(cids, ensure_ascii=False), now, bvid),
-            )
+            row = conn.execute(
+                "SELECT uid, cids_json FROM videos WHERE bvid = ?", (bvid,)
+            ).fetchone()
+            old_cids_json = ""
+            if row is not None:
+                if row["uid"]:
+                    uid_val = str(row["uid"]).strip()
+                old_cids_json = str(row["cids_json"] or "")
+            cids_changed = old_cids_json != new_cids_json
+            if cids_changed:
+                conn.execute(
+                    """
+                    UPDATE videos
+                    SET cids_json = ?,
+                        online_backoff_until_ts = 0,
+                        updated_at = ?
+                    WHERE bvid = ?
+                    """,
+                    (new_cids_json, now, bvid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE videos SET cids_json = ?, updated_at = ? WHERE bvid = ?",
+                    (new_cids_json, now, bvid),
+                )
         self._mark_uid_dirty(uid_val, bvids=[bvid])
 
     @staticmethod
