@@ -136,8 +136,10 @@ async def get_personal_earnings(
 
     target_uid, campaign = _resolve_owner_and_campaign(uid, period)
     now_ts = int(time.time())
+    submission_end_ts = campaign.submission_end_ts
+    stats_end_ts = campaign.effective_stats_end_ts
 
-    if now_ts > campaign.end_ts:
+    if now_ts > stats_end_ts:
         frozen_payload = await asyncio.to_thread(
             db.get_earnings_frozen_snapshot, target_uid, campaign.id
         )
@@ -145,29 +147,29 @@ async def get_personal_earnings(
             return frozen_payload
 
     sync_info = {"synced_count": 0, "errors": []}
-    if sync_missing and now_ts <= campaign.end_ts + 86400:
+    if sync_missing and now_ts <= stats_end_ts + 86400:
         videos_initial = await asyncio.to_thread(
-            db.get_earnings_videos, target_uid, campaign.start_ts, campaign.end_ts
+            db.get_earnings_videos, target_uid, campaign.start_ts, submission_end_ts
         )
         if any(not v.get("tags_synced_at") for v in videos_initial):
             sync_info = await _sync_period_videos_and_tags(
                 request,
                 uid=target_uid,
                 start_ts=campaign.start_ts,
-                end_ts=campaign.end_ts,
+                end_ts=submission_end_ts,
                 sync_video_list=False,
                 only_missing_tags=True,
             )
 
     videos = await asyncio.to_thread(
-        db.get_earnings_videos, target_uid, campaign.start_ts, campaign.end_ts
+        db.get_earnings_videos, target_uid, campaign.start_ts, submission_end_ts
     )
     payload = compute_campaign_earnings(
         campaign, videos, uid=target_uid, now_ts=now_ts
     )
     payload["sync_info"] = sync_info
 
-    if now_ts > campaign.end_ts:
+    if now_ts > stats_end_ts:
         can_freeze = (
             not sync_info["errors"]
             and int(payload["summary"].get("tags_unsynced_count") or 0) == 0
@@ -199,8 +201,10 @@ async def refresh_personal_earnings(
 
     target_uid, campaign = _resolve_owner_and_campaign(uid, period)
     now_ts = int(time.time())
+    submission_end_ts = campaign.submission_end_ts
+    stats_end_ts = campaign.effective_stats_end_ts
 
-    if now_ts > campaign.end_ts and not force:
+    if now_ts > stats_end_ts and not force:
         frozen_payload = await asyncio.to_thread(
             db.get_earnings_frozen_snapshot, target_uid, campaign.id
         )
@@ -212,19 +216,19 @@ async def refresh_personal_earnings(
         request,
         uid=target_uid,
         start_ts=campaign.start_ts,
-        end_ts=campaign.end_ts,
+        end_ts=submission_end_ts,
         sync_video_list=True,
         only_missing_tags=False,
     )
     videos = await asyncio.to_thread(
-        db.get_earnings_videos, target_uid, campaign.start_ts, campaign.end_ts
+        db.get_earnings_videos, target_uid, campaign.start_ts, submission_end_ts
     )
     payload = compute_campaign_earnings(
         campaign, videos, uid=target_uid, now_ts=now_ts
     )
     payload["sync_info"] = sync_info
 
-    if now_ts > campaign.end_ts:
+    if now_ts > stats_end_ts:
         can_freeze = (
             not sync_info["errors"]
             and int(payload["summary"].get("tags_unsynced_count") or 0) == 0

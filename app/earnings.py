@@ -40,6 +40,25 @@ class EarningsCampaign:
     tiers: tuple[EarningsTier, ...]
     tags: tuple[str, ...] = ()
     include_viral_bonus: bool = False
+    stats_end_date: str = ""
+    stats_end_ts: int = 0
+    stats_grace_days: int = 0
+
+    @property
+    def submission_end_date(self) -> str:
+        return self.end_date
+
+    @property
+    def submission_end_ts(self) -> int:
+        return self.end_ts
+
+    @property
+    def effective_stats_end_date(self) -> str:
+        return self.stats_end_date or self.end_date
+
+    @property
+    def effective_stats_end_ts(self) -> int:
+        return self.stats_end_ts if self.stats_end_ts > 0 else self.end_ts
 
     @property
     def match_tags(self) -> tuple[str, ...]:
@@ -95,9 +114,12 @@ EARNINGS_CAMPAIGNS: tuple[EarningsCampaign, ...] = (
         tag="崩坏：因缘精灵创作者激励计划",
         tags=("崩坏：因缘精灵创作者激励计划", "因缘灵感补给站"),
         start_date="2026-11-27",
-        end_date="2026-12-15",
+        end_date="2026-12-13",
         start_ts=_bjt_ts(2026, 11, 27, 0, 0, 0),
-        end_ts=_bjt_ts(2026, 12, 15, 23, 59, 59),
+        end_ts=_bjt_ts(2026, 12, 13, 23, 59, 59),
+        stats_end_date="2026-12-20",
+        stats_end_ts=_bjt_ts(2026, 12, 20, 23, 59, 59),
+        stats_grace_days=7,
         min_video_play=3000,
         min_qualified_videos=8,
         top_likes_count=10,
@@ -125,16 +147,31 @@ def get_campaign(period_id: Optional[str] = None) -> Optional[EarningsCampaign]:
     return None
 
 
+def _resolve_campaign_phase(
+    campaign: EarningsCampaign, ts: int
+) -> tuple[str, int, int, int]:
+    """Return (status, remaining_seconds, submission_remaining_seconds, stats_remaining_seconds)."""
+    sub_end_ts = campaign.submission_end_ts
+    stats_end_ts = campaign.effective_stats_end_ts
+    if ts < campaign.start_ts:
+        sub_rem = max(0, sub_end_ts - campaign.start_ts)
+        stats_rem = max(0, stats_end_ts - campaign.start_ts)
+        return "upcoming", sub_rem, sub_rem, stats_rem
+    if ts <= sub_end_ts:
+        sub_rem = max(0, sub_end_ts - ts)
+        stats_rem = max(0, stats_end_ts - ts)
+        return "active", sub_rem, sub_rem, stats_rem
+    if ts <= stats_end_ts:
+        stats_rem = max(0, stats_end_ts - ts)
+        return "counting", stats_rem, 0, stats_rem
+    return "ended", 0, 0, 0
+
+
 def list_campaign_summaries(now_ts: Optional[int] = None) -> list[dict[str, Any]]:
     ts = int(now_ts if now_ts is not None else time.time())
     items: list[dict[str, Any]] = []
     for c in EARNINGS_CAMPAIGNS:
-        if ts < c.start_ts:
-            status = "upcoming"
-        elif ts <= c.end_ts:
-            status = "active"
-        else:
-            status = "ended"
+        status, _, _, _ = _resolve_campaign_phase(c, ts)
         items.append(
             {
                 "id": c.id,
@@ -144,6 +181,9 @@ def list_campaign_summaries(now_ts: Optional[int] = None) -> list[dict[str, Any]
                 "tags": list(c.match_tags),
                 "start_date": c.start_date,
                 "end_date": c.end_date,
+                "submission_end_date": c.submission_end_date,
+                "stats_end_date": c.effective_stats_end_date,
+                "stats_grace_days": c.stats_grace_days,
                 "status": status,
             }
         )
@@ -151,12 +191,16 @@ def list_campaign_summaries(now_ts: Optional[int] = None) -> list[dict[str, Any]
 
 
 def get_active_campaign_window(now_ts: Optional[int] = None) -> Optional[tuple[int, int]]:
-    """Return (min_start_ts, max_end_ts) across campaigns that are active or recently ended within 24h."""
+    """Return (min_start_ts, max_submission_end_ts) for campaigns active/counting or ended within 24h."""
     ts = int(now_ts if now_ts is not None else time.time())
-    relevant = [c for c in EARNINGS_CAMPAIGNS if c.start_ts <= ts <= c.end_ts + 86400]
+    relevant = [
+        c
+        for c in EARNINGS_CAMPAIGNS
+        if c.start_ts <= ts <= c.effective_stats_end_ts + 86400
+    ]
     if not relevant:
         return None
-    return min(c.start_ts for c in relevant), max(c.end_ts for c in relevant)
+    return min(c.start_ts for c in relevant), max(c.submission_end_ts for c in relevant)
 
 
 def parse_video_tags(raw_tags: Any) -> list[str]:
@@ -242,15 +286,13 @@ def compute_campaign_earnings(
 ) -> dict[str, Any]:
     """Evaluate real-time earnings, tier unlock status, and per-video breakdown for a campaign."""
     ts = int(now_ts if now_ts is not None else time.time())
-    if ts < campaign.start_ts:
-        period_status = "upcoming"
-        remaining_seconds = max(0, campaign.end_ts - campaign.start_ts)
-    elif ts <= campaign.end_ts:
-        period_status = "active"
-        remaining_seconds = max(0, campaign.end_ts - ts)
-    else:
-        period_status = "ended"
-        remaining_seconds = 0
+    (
+        period_status,
+        remaining_seconds,
+        submission_remaining_seconds,
+        stats_remaining_seconds,
+    ) = _resolve_campaign_phase(campaign, ts)
+    submission_end_ts = campaign.submission_end_ts
 
     period_videos: list[dict[str, Any]] = []
     tags_unsynced_count = 0
@@ -274,7 +316,7 @@ def compute_campaign_earnings(
 
     for raw in deduped_videos:
         pubdate = int(raw.get("pubdate") or 0)
-        if pubdate <= 0 or pubdate < campaign.start_ts or pubdate > campaign.end_ts:
+        if pubdate <= 0 or pubdate < campaign.start_ts or pubdate > submission_end_ts:
             continue
         period_videos.append(raw)
         if not raw.get("tags_synced_at"):
@@ -464,10 +506,17 @@ def compute_campaign_earnings(
             "tags": list(campaign.match_tags),
             "start_date": campaign.start_date,
             "end_date": campaign.end_date,
+            "submission_end_date": campaign.submission_end_date,
+            "stats_end_date": campaign.effective_stats_end_date,
+            "stats_grace_days": campaign.stats_grace_days,
             "start_ts": campaign.start_ts,
             "end_ts": campaign.end_ts,
+            "submission_end_ts": campaign.submission_end_ts,
+            "stats_end_ts": campaign.effective_stats_end_ts,
             "status": period_status,
             "remaining_seconds": remaining_seconds,
+            "submission_remaining_seconds": submission_remaining_seconds,
+            "stats_remaining_seconds": stats_remaining_seconds,
             "frozen": frozen,
             "frozen_at": frozen_at,
         },

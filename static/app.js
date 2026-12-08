@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261207a";
+} from "./charts.js?v=20261208a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261207a";
+} from "./motion.js?v=20261208a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -30,7 +30,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261207a";
+} from "./cache-store.js?v=20261208a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -38,7 +38,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261207a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261208a").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -5614,11 +5614,38 @@ function renderEarningsModal(data) {
   const tiers = Array.isArray(data.tiers) ? data.tiers : [];
   const videos = Array.isArray(data.videos) ? data.videos : [];
 
+  const startDate = String(period.start_date || "");
+  const submissionEndDate = String(period.submission_end_date || period.end_date || "");
+  const statsEndDate = String(period.stats_end_date || submissionEndDate);
+  const hasSeparateStatsWindow = Boolean(statsEndDate && statsEndDate !== submissionEndDate);
+  const statsGraceDays = Number(period.stats_grace_days || 0);
+
   const periodChip = document.getElementById("earningsPeriodChip");
   if (periodChip) {
-    const startShort = String(period.start_date || "").slice(5).replace("-", ".");
-    const endShort = String(period.end_date || "").slice(5).replace("-", ".");
-    periodChip.textContent = `${period.short_name || "第一期"} · ${startShort} — ${endShort}`;
+    const startShort = startDate.slice(5).replace("-", ".");
+    const endShort = submissionEndDate.slice(5).replace("-", ".");
+    periodChip.textContent = hasSeparateStatsWindow
+      ? `${period.short_name || "第一期"} · 投稿 ${startShort} — ${endShort}`
+      : `${period.short_name || "第一期"} · ${startShort} — ${endShort}`;
+    periodChip.title = `投稿窗口：${startDate} 00:00:00 至 ${submissionEndDate} 23:59:59`;
+  }
+
+  const statsChip = document.getElementById("earningsStatsChip");
+  if (statsChip) {
+    if (hasSeparateStatsWindow) {
+      const statsShort = statsEndDate.slice(5).replace("-", ".");
+      statsChip.textContent =
+        statsGraceDays > 0
+          ? `统计至 ${statsShort} (+${statsGraceDays}天)`
+          : `统计至 ${statsShort}`;
+      statsChip.title =
+        statsGraceDays > 0
+          ? `数据统计截止：${statsEndDate} 23:59:59（投稿截止后 +${statsGraceDays} 天定格）`
+          : `数据统计截止：${statsEndDate} 23:59:59`;
+      statsChip.classList.remove("hidden");
+    } else {
+      statsChip.classList.add("hidden");
+    }
   }
 
   const statusChip = document.getElementById("earningsPeriodStatusChip");
@@ -5626,10 +5653,23 @@ function renderEarningsModal(data) {
     statusChip.classList.remove("status-success", "status-warn");
     if (period.status === "ended") {
       statusChip.textContent = period.frozen ? "已结期 · 已定格" : "已结期";
+      statusChip.title = `数据统计已于 ${statsEndDate} 23:59:59 截止`;
+    } else if (period.status === "counting") {
+      const statsRem = period.stats_remaining_seconds ?? period.remaining_seconds;
+      statusChip.textContent = `投稿已截止 · 数据统计${formatRemainingWindow(statsRem)}`;
+      statusChip.title = `投稿已于 ${submissionEndDate} 23:59:59 截止，新稿不再计入；数据统计持续至 ${statsEndDate} 23:59:59`;
+      statusChip.classList.add("status-warn");
     } else if (period.status === "upcoming") {
       statusChip.textContent = "未开始";
+      statusChip.title = `活动将于 ${startDate} 00:00:00 开始`;
     } else {
-      statusChip.textContent = `进行中 · ${formatRemainingWindow(period.remaining_seconds)}`;
+      const subRem = period.submission_remaining_seconds ?? period.remaining_seconds;
+      statusChip.textContent = hasSeparateStatsWindow
+        ? `投稿中 · ${formatRemainingWindow(subRem)}`
+        : `进行中 · ${formatRemainingWindow(subRem)}`;
+      statusChip.title = hasSeparateStatsWindow
+        ? `投稿截止：${submissionEndDate} 23:59:59；数据统计截止：${statsEndDate} 23:59:59`
+        : `活动截止：${submissionEndDate} 23:59:59`;
       statusChip.classList.add("status-success");
     }
   }
@@ -5871,7 +5911,9 @@ async function loadPersonalEarnings({ refresh = false } = {}) {
     if (refresh) {
       const synced = Number(data?.sync_info?.synced_count || 0);
       const errs = Array.isArray(data?.sync_info?.errors) ? data.sync_info.errors : [];
-      if (errs.length > 0) {
+      if (data?.sync_info?.skipped_frozen) {
+        setEarningsStatus("本期数据统计已截止并定格，当前展示最终结算快照", "ok");
+      } else if (errs.length > 0) {
         setEarningsStatus(`已同步 ${synced} 条视频，部分请求失败：${errs[0]}`, "err");
       } else {
         setEarningsStatus(`同步完成，已更新 ${synced} 条活动期稿件数据`, "ok");

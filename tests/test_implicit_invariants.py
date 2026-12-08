@@ -92,7 +92,7 @@ def test_earnings_hamilton_allocation_dedup_and_freeze_guard(tmp_path: Path, mon
         ],
     )
     app = create_app(database=db, enable_scheduler=False)
-    monkeypatch.setattr("app.routers.earnings.time.time", lambda: camp.end_ts + 3600)
+    monkeypatch.setattr("app.routers.earnings.time.time", lambda: camp.effective_stats_end_ts + 3600)
     with TestClient(app) as client:
         assert client.post("/api/admin/verify", json={"password": "pw-freeze"}).status_code == 200
         # Delete the prior manual frozen snapshot so router computes fresh
