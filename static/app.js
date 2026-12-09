@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261208a";
+} from "./charts.js?v=20261209a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261208a";
+} from "./motion.js?v=20261209a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -30,7 +30,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261208a";
+} from "./cache-store.js?v=20261209a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -38,7 +38,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261208a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261209a").then((mod) => {
       demoMod = mod;
       return mod;
     });

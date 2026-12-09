@@ -5,18 +5,18 @@
  * - /api/* and SSE (/api/events): Always bypass SW completely
  */
 
-const CACHE_VERSION = "bilipulse-shell-v20261208a";
-const ASSET_CACHE = "bilipulse-assets-v20261208a";
+const CACHE_VERSION = "bilipulse-shell-v20261209a";
+const ASSET_CACHE = "bilipulse-assets-v20261209a";
 const ALLOWED_CACHES = new Set([CACHE_VERSION, ASSET_CACHE]);
 
 const PRECACHE_URLS = [
-  "/static/tokens-layout.css?v=20261208a",
-  "/static/styles.css?v=20261208a",
-  "/static/app.js?v=20261208a",
-  "/static/cache-store.js?v=20261208a",
-  "/static/charts.js?v=20261208a",
-  "/static/motion.js?v=20261208a",
-  "/static/demo-data.js?v=20261208a",
+  "/static/tokens-layout.css?v=20261209a",
+  "/static/styles.css?v=20261209a",
+  "/static/app.js?v=20261209a",
+  "/static/cache-store.js?v=20261209a",
+  "/static/charts.js?v=20261209a",
+  "/static/motion.js?v=20261209a",
+  "/static/demo-data.js?v=20261209a",
 ];
 
 self.addEventListener("install", (event) => {

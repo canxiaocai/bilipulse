@@ -257,60 +257,73 @@ def test_earnings_tiered_cpm_and_rules_math():
     assert matched_by_bvid["BV1second0001"] == [SECONDARY_TAG]
     assert matched_by_bvid["BV1both000001"] == [TARGET_TAG, SECONDARY_TAG]
 
-    # 5) Submission deadline (2026-12-13 23:59:59) vs stats deadline (+7d -> 2026-12-20 23:59:59)
+    # 5) Unified month-end submission & stats deadline (2026-12-31 23:59:59+08:00)
     assert campaign.start_date == "2026-11-27"
-    assert campaign.end_date == "2026-12-13"
-    assert campaign.submission_end_date == "2026-12-13"
-    assert campaign.effective_stats_end_date == "2026-12-20"
-    assert campaign.stats_grace_days == 7
-    assert campaign.submission_end_ts == _ts(2026, 12, 13, 23, 59, 59)
-    assert campaign.effective_stats_end_ts == _ts(2026, 12, 20, 23, 59, 59)
-    assert campaign.effective_stats_end_ts - campaign.submission_end_ts == 7 * 86400
+    assert campaign.end_date == "2026-12-31"
+    assert campaign.submission_end_date == "2026-12-31"
+    assert campaign.effective_stats_end_date == "2026-12-31"
+    assert campaign.stats_grace_days == 0
+    assert campaign.submission_end_ts == _ts(2026, 12, 31, 23, 59, 59)
+    assert campaign.effective_stats_end_ts == _ts(2026, 12, 31, 23, 59, 59)
 
     videos_deadline_edge = [
         {
             "bvid": "BV1ontime0001",
-            "title": "Published right at 12-13 23:59:59",
-            "pubdate": _ts(2026, 12, 13, 23, 59, 59),
+            "title": "Published right at 12-31 23:59:59",
+            "pubdate": _ts(2026, 12, 31, 23, 59, 59),
             "play_count": 6_000,
             "like_count": 700,
             "reply_count": 20,
             "tags": [TARGET_TAG],
-            "tags_synced_at": "2026-12-14T00:01:00+08:00",
+            "tags_synced_at": "2027-01-01T00:01:00+08:00",
         },
         {
             "bvid": "BV1toolate001",
-            "title": "Published 1s after submission deadline (12-14 00:00:00)",
-            "pubdate": _ts(2026, 12, 14, 0, 0, 0),
+            "title": "Published 1s after deadline (01-01 00:00:00)",
+            "pubdate": _ts(2027, 1, 1, 0, 0, 0),
             "play_count": 80_000,
             "like_count": 5_000,
             "reply_count": 300,
             "tags": [TARGET_TAG],
-            "tags_synced_at": "2026-12-14T00:05:00+08:00",
+            "tags_synced_at": "2027-01-01T00:05:00+08:00",
         },
     ]
-    res_counting = compute_campaign_earnings(
-        campaign, videos_deadline_edge, uid=OWNER_UID, now_ts=_ts(2026, 12, 15, 12, 0, 0)
+    res_active_late = compute_campaign_earnings(
+        campaign, videos_deadline_edge, uid=OWNER_UID, now_ts=_ts(2026, 12, 25, 12, 0, 0)
     )
-    assert res_counting["period"]["status"] == "counting"
-    assert res_counting["period"]["submission_remaining_seconds"] == 0
-    assert res_counting["period"]["stats_remaining_seconds"] == (
-        _ts(2026, 12, 20, 23, 59, 59) - _ts(2026, 12, 15, 12, 0, 0)
+    assert res_active_late["period"]["status"] == "active"
+    assert res_active_late["period"]["submission_remaining_seconds"] == (
+        _ts(2026, 12, 31, 23, 59, 59) - _ts(2026, 12, 25, 12, 0, 0)
     )
-    assert res_counting["summary"]["matched_video_count"] == 1
-    assert [v["bvid"] for v in res_counting["videos"]] == ["BV1ontime0001"]
-    assert res_counting["summary"]["total_play"] == 6_000
+    assert res_active_late["period"]["stats_remaining_seconds"] == (
+        _ts(2026, 12, 31, 23, 59, 59) - _ts(2026, 12, 25, 12, 0, 0)
+    )
+    assert res_active_late["summary"]["matched_video_count"] == 1
+    assert [v["bvid"] for v in res_active_late["videos"]] == ["BV1ontime0001"]
+    assert res_active_late["summary"]["total_play"] == 6_000
 
-    # Active campaign tag-sync window stays open during stats grace window, targeting [start, sub_end]
-    assert get_active_campaign_window(_ts(2026, 12, 15, 12, 0, 0)) == (
+    res_ended = compute_campaign_earnings(
+        campaign, videos_deadline_edge, uid=OWNER_UID, now_ts=_ts(2027, 1, 1, 0, 0, 0)
+    )
+    assert res_ended["period"]["status"] == "ended"
+    assert res_ended["period"]["submission_remaining_seconds"] == 0
+    assert res_ended["period"]["stats_remaining_seconds"] == 0
+    assert [v["bvid"] for v in res_ended["videos"]] == ["BV1ontime0001"]
+
+    # Active campaign tag-sync window stays open through month-end + 24h buffer
+    assert get_active_campaign_window(_ts(2026, 12, 25, 12, 0, 0)) == (
         campaign.start_ts,
         campaign.submission_end_ts,
     )
-    assert get_active_campaign_window(_ts(2026, 12, 20, 23, 59, 59)) == (
+    assert get_active_campaign_window(_ts(2026, 12, 31, 23, 59, 59)) == (
         campaign.start_ts,
         campaign.submission_end_ts,
     )
-    assert get_active_campaign_window(_ts(2026, 12, 22, 0, 0, 0)) is None
+    assert get_active_campaign_window(_ts(2027, 1, 1, 23, 59, 59)) == (
+        campaign.start_ts,
+        campaign.submission_end_ts,
+    )
+    assert get_active_campaign_window(_ts(2027, 1, 2, 0, 0, 0)) is None
 
 
 def test_earnings_api_protection_owner_restriction_refresh_and_freeze(
@@ -378,27 +391,42 @@ def test_earnings_api_protection_owner_restriction_refresh_and_freeze(
         assert data["videos"][0]["bvid"] == "BV1dd1tzqEj7"
         assert data["videos"][0]["reply_count"] == 45
 
-        # During stats counting window (Dec 14..Dec 20):
-        # - Videos published after Dec 13 23:59:59 are NOT counted
-        # - Existing Period 1 videos keep updating live and are NOT frozen yet
+        # Late-December submission (e.g. Dec 25) is counted; Jan 1 video is excluded
         db.upsert_videos(
             OWNER_UID,
             [
                 {
-                    "bvid": "BV1afterSub01",
+                    "bvid": "BV1lateDec001",
                     "aid": 1002,
-                    "title": "After submission deadline",
+                    "title": "Published late December",
                     "pic": "https://i0.hdslb.com/test2.jpg",
-                    "pubdate": _ts(2026, 12, 14, 0, 0, 0),
+                    "pubdate": _ts(2026, 12, 25, 18, 0, 0),
+                    "duration": 90,
+                    "play_count": 4_000,
+                },
+                {
+                    "bvid": "BV1afterEnd01",
+                    "aid": 1003,
+                    "title": "After month-end deadline",
+                    "pic": "https://i0.hdslb.com/test3.jpg",
+                    "pubdate": _ts(2027, 1, 1, 0, 0, 0),
                     "duration": 90,
                     "play_count": 50_000,
-                }
+                },
             ],
         )
         db.update_video_stats_batch(
             [
                 {
-                    "bvid": "BV1afterSub01",
+                    "bvid": "BV1lateDec001",
+                    "play_count": 4_000,
+                    "like_count": 600,
+                    "coin_count": 40,
+                    "reply_count": 20,
+                    "tags": [TARGET_TAG],
+                },
+                {
+                    "bvid": "BV1afterEnd01",
                     "play_count": 50_000,
                     "like_count": 2000,
                     "coin_count": 100,
@@ -415,26 +443,26 @@ def test_earnings_api_protection_owner_restriction_refresh_and_freeze(
                 },
             ]
         )
-        during_stats = _ts(2026, 12, 16, 1)
-        monkeypatch.setattr("app.routers.earnings.time.time", lambda: during_stats)
-        r_counting = client.get(f"/api/earnings?uid={OWNER_UID}&sync_missing=false")
-        assert r_counting.status_code == 200
-        counting_data = r_counting.json()
-        assert counting_data["period"]["status"] == "counting"
-        assert counting_data["period"]["frozen"] is False
-        assert counting_data["summary"]["qualified_video_count"] == 1
-        assert counting_data["summary"]["total_play"] == 8000
-        assert [v["bvid"] for v in counting_data["videos"]] == ["BV1dd1tzqEj7"]
+        during_late_dec = _ts(2026, 12, 26, 12)
+        monkeypatch.setattr("app.routers.earnings.time.time", lambda: during_late_dec)
+        r_active = client.get(f"/api/earnings?uid={OWNER_UID}&sync_missing=false")
+        assert r_active.status_code == 200
+        active_data = r_active.json()
+        assert active_data["period"]["status"] == "active"
+        assert active_data["period"]["frozen"] is False
+        assert active_data["summary"]["qualified_video_count"] == 2
+        assert active_data["summary"]["total_play"] == 12_000
+        assert [v["bvid"] for v in active_data["videos"]] == ["BV1dd1tzqEj7", "BV1lateDec001"]
 
-        # Stats-end freeze: simulate clock after 2026-12-20 23:59:59+08:00
-        after_end = _ts(2026, 12, 21, 1)
+        # Month-end freeze: simulate clock after 2026-12-31 23:59:59+08:00
+        after_end = _ts(2027, 1, 1, 1)
         monkeypatch.setattr("app.routers.earnings.time.time", lambda: after_end)
         r_freeze = client.get(f"/api/earnings?uid={OWNER_UID}&sync_missing=false")
         assert r_freeze.status_code == 200
         frozen_data = r_freeze.json()
         assert frozen_data["period"]["status"] == "ended"
         assert frozen_data["period"]["frozen"] is True
-        assert frozen_data["summary"]["total_play"] == 8000
+        assert frozen_data["summary"]["total_play"] == 12_000
 
         # Subsequent play growth after stats end does NOT change the frozen Period 1 snapshot
         db.update_video_stats_batch(
@@ -451,7 +479,7 @@ def test_earnings_api_protection_owner_restriction_refresh_and_freeze(
         )
         r_after = client.get(f"/api/earnings?uid={OWNER_UID}&sync_missing=false")
         assert r_after.status_code == 200
-        assert r_after.json()["summary"]["total_play"] == 8000
+        assert r_after.json()["summary"]["total_play"] == 12_000
         assert r_after.json()["period"]["frozen"] is True
 
         # Frontend HTML includes earnings modal, stats chip & admin remember UI
