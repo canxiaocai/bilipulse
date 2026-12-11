@@ -5,30 +5,57 @@
  * - /api/* and SSE (/api/events): Always bypass SW completely
  */
 
-const CACHE_VERSION = "bilipulse-shell-v20261209a";
-const ASSET_CACHE = "bilipulse-assets-v20261209a";
+const CACHE_VERSION = "bilipulse-shell-v20261211a";
+const ASSET_CACHE = "bilipulse-assets-v20261211a";
 const ALLOWED_CACHES = new Set([CACHE_VERSION, ASSET_CACHE]);
 
 const PRECACHE_URLS = [
-  "/static/tokens-layout.css?v=20261209a",
-  "/static/styles.css?v=20261209a",
-  "/static/app.js?v=20261209a",
-  "/static/cache-store.js?v=20261209a",
-  "/static/charts.js?v=20261209a",
-  "/static/motion.js?v=20261209a",
-  "/static/demo-data.js?v=20261209a",
+  "/static/tokens-layout.css?v=20261211a",
+  "/static/styles.css?v=20261211a",
+  "/static/app.js?v=20261211a",
+  "/static/cache-store.js?v=20261211a",
+  "/static/charts.js?v=20261211a",
+  "/static/motion.js?v=20261211a",
+  "/static/demo-data.js?v=20261211a",
 ];
+
+const INLINE_BOOTSTRAP_RE =
+  /<script id="bili-inline-bootstrap" type="application\/json">[\s\S]*?<\/script>/;
+
+async function stripInlineBootstrap(response) {
+  try {
+    const html = await response.text();
+    const cleaned = INLINE_BOOTSTRAP_RE.test(html)
+      ? html.replace(INLINE_BOOTSTRAP_RE, "")
+      : html;
+    return new Response(cleaned, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache",
+      },
+    });
+  } catch {
+    return response;
+  }
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     Promise.all([
       caches
         .open(CACHE_VERSION)
-        .then((cache) =>
-          cache
-            .add(new Request("/", { credentials: "same-origin", cache: "no-cache" }))
-            .catch(() => {})
-        ),
+        .then(async (cache) => {
+          try {
+            const resp = await fetch(
+              new Request("/", { credentials: "same-origin", cache: "no-cache" })
+            );
+            if (resp && resp.ok && resp.status === 200) {
+              const shellResp = await stripInlineBootstrap(resp);
+              await cache.put(new Request("/", { credentials: "same-origin" }), shellResp);
+            }
+          } catch {}
+        }),
       caches.open(ASSET_CACHE).then((cache) =>
         Promise.allSettled(
           PRECACHE_URLS.map((url) =>
@@ -90,9 +117,10 @@ self.addEventListener("fetch", (event) => {
         const cacheKey = new Request("/", { credentials: "same-origin" });
         const cached = await cache.match(cacheKey);
         const networkPromise = fetch(request)
-          .then((fresh) => {
+          .then(async (fresh) => {
             if (fresh && fresh.ok && fresh.status === 200) {
-              cache.put(cacheKey, fresh.clone()).catch(() => {});
+              const shellCopy = await stripInlineBootstrap(fresh.clone());
+              cache.put(cacheKey, shellCopy).catch(() => {});
             }
             return fresh;
           })

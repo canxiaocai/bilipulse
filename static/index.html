@@ -8,6 +8,7 @@
   <link rel="dns-prefetch" href="https://i0.hdslb.com" />
   <link rel="dns-prefetch" href="https://i1.hdslb.com" />
   <link rel="dns-prefetch" href="https://i2.hdslb.com" />
+  <!--__BILI_INLINE_BOOTSTRAP__-->
   <script>
     try {
       const savedTheme = localStorage.getItem("bilipulse_theme");
@@ -15,6 +16,10 @@
         document.documentElement.dataset.theme = savedTheme;
       }
       const savedUid = String(localStorage.getItem("bilipulse_active_uid") || "").trim();
+      const validSavedUid = /^\d+$/.test(savedUid) ? savedUid : "";
+      if (validSavedUid) {
+        document.cookie = "bilipulse_uid=" + validSavedUid + "; Path=/; Max-Age=31536000; SameSite=Lax";
+      }
       const params = new URLSearchParams({
         hours: "24",
         max_points: "480",
@@ -25,24 +30,71 @@
       }
       params.set("video_limit", "50");
       const bootUrl = "/api/dashboard?" + params.toString();
-      window.__biliEarlyBootstrap = {
-        uid: /^\d+$/.test(savedUid) ? savedUid : "",
-        hours: 24,
-        url: bootUrl,
-        promise: fetch(bootUrl, {
-          cache: "no-store",
-          credentials: "same-origin",
-          priority: "high",
-        })
-          .then(async (resp) => {
-            if (!resp.ok) return null;
-            const rev = Number(resp.headers.get("X-Data-Revision") || 0);
-            const etag = resp.headers.get("ETag") || "";
-            const data = await resp.json();
-            return { data, rev, etag, url: bootUrl };
+
+      let usedInline = false;
+      const inlineEl = document.getElementById("bili-inline-bootstrap");
+      if (inlineEl && inlineEl.textContent) {
+        try {
+          const parsed = JSON.parse(inlineEl.textContent);
+          inlineEl.remove();
+          const inlineUid = String(parsed?.uid || parsed?.data?.settings?.uid || "").trim();
+          const reqUid = String(parsed?.requested_uid || "").trim();
+          const uidMatches = !validSavedUid || inlineUid === validSavedUid || reqUid === validSavedUid;
+          if (parsed && parsed.data && Number(parsed.hours) === 24 && uidMatches) {
+            window.__biliEarlyBootstrap = {
+              uid: validSavedUid,
+              hours: 24,
+              url: bootUrl,
+              inline: true,
+              promise: Promise.resolve({
+                data: parsed.data,
+                rev: Number(parsed.rev || 0),
+                etag: String(parsed.etag || ""),
+                url: bootUrl,
+              }),
+            };
+            usedInline = true;
+          }
+        } catch {}
+      }
+
+      if (!usedInline) {
+        const reqHeaders = {};
+        let savedBootEtag = "";
+        try {
+          const rawEtag = localStorage.getItem("bilipulse_boot_etag_v1");
+          if (rawEtag) {
+            const parsedEtag = JSON.parse(rawEtag);
+            if (parsedEtag && parsedEtag.url === bootUrl && parsedEtag.etag) {
+              savedBootEtag = String(parsedEtag.etag);
+              reqHeaders["If-None-Match"] = savedBootEtag;
+            }
+          }
+        } catch {}
+        window.__biliEarlyBootstrap = {
+          uid: validSavedUid,
+          hours: 24,
+          url: bootUrl,
+          inline: false,
+          promise: fetch(bootUrl, {
+            cache: "no-store",
+            credentials: "same-origin",
+            priority: "high",
+            headers: reqHeaders,
           })
-          .catch(() => null),
-      };
+            .then(async (resp) => {
+              const rev = Number(resp.headers.get("X-Data-Revision") || 0);
+              const etag = resp.headers.get("ETag") || savedBootEtag || "";
+              if (resp.status === 304) {
+                return { notModified: true, rev, etag, url: bootUrl };
+              }
+              if (!resp.ok) return null;
+              const data = await resp.json();
+              return { data, rev, etag, url: bootUrl };
+            })
+            .catch(() => null),
+        };
+      }
       if ("serviceWorker" in navigator && location.protocol !== "file:") {
         navigator.serviceWorker.addEventListener("controllerchange", () => {
           if (!window.__biliAppBooted) {
@@ -62,12 +114,12 @@
   </script>
   <title>B站账号实时监控</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' fill='%2307090E'/%3E%3Crect x='2.5' y='4.5' width='23' height='19' stroke='%2300E5FF' stroke-width='2'/%3E%3Cpolyline points='5.5,16 9,16 11.2,10.5 14,20 16.8,13 19,16 22.5,16' stroke='%23FF2A7A' stroke-width='2.2' stroke-linecap='square' stroke-linejoin='miter'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/tokens-layout.css?v=20261209a" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209a" />
-  <link rel="modulepreload" href="/static/app.js?v=20261209a" />
-  <link rel="modulepreload" href="/static/cache-store.js?v=20261209a" />
-  <link rel="modulepreload" href="/static/charts.js?v=20261209a" />
-  <link rel="modulepreload" href="/static/motion.js?v=20261209a" />
+  <link rel="stylesheet" href="/static/tokens-layout.css?v=20261211a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261211a" />
+  <link rel="modulepreload" href="/static/app.js?v=20261211a" />
+  <link rel="modulepreload" href="/static/cache-store.js?v=20261211a" />
+  <link rel="modulepreload" href="/static/charts.js?v=20261211a" />
+  <link rel="modulepreload" href="/static/motion.js?v=20261211a" />
 </head>
 <body>
   <div class="studio-shell" id="studioShell">
@@ -1185,6 +1237,6 @@
   <!-- HUD Toast Notifications Stack -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261209a"></script>
+  <script type="module" src="/static/app.js?v=20261211a"></script>
 </body>
 </html>

@@ -1296,6 +1296,36 @@ class CrawlService:
                 video_online_items=ctx.video_online_items,
             )
 
+            def _post_snapshot_warm_and_summary() -> dict[str, Any]:
+                if ctx.video_online_items and hasattr(self.db, "warm_uid_video_cache"):
+                    self.db.warm_uid_video_cache(target_uid)
+                latest, prev = self.db.get_latest_two_snapshots(target_uid)
+                f_delta: Optional[int] = None
+                o_delta: Optional[int] = None
+                if latest and prev:
+                    if (
+                        latest.get("follower_count") is not None
+                        and prev.get("follower_count") is not None
+                    ):
+                        f_delta = latest["follower_count"] - prev["follower_count"]
+                    if (
+                        latest.get("online_viewers_total") is not None
+                        and prev.get("online_viewers_total") is not None
+                    ):
+                        o_delta = latest["online_viewers_total"] - prev["online_viewers_total"]
+                return {
+                    "follower_count": latest.get("follower_count") if latest else ctx.follower_count,
+                    "online_viewers_total": (
+                        latest.get("online_viewers_total") if latest else ctx.online_viewers_total
+                    ),
+                    "follower_delta": f_delta,
+                    "online_delta": o_delta,
+                    "video_count": ctx.video_count,
+                    "collected_at": latest.get("collected_at") if latest else None,
+                }
+
+            snap_summary = await asyncio.to_thread(_post_snapshot_warm_and_summary)
+
             self.crawling_uid = None
             snapshot_emitted = True
             self._emit(
@@ -1303,6 +1333,7 @@ class CrawlService:
                 uid=target_uid,
                 snapshot_id=snapshot_id,
                 status=status,
+                **snap_summary,
             )
 
             return {
@@ -1631,6 +1662,10 @@ class CrawlService:
                             await asyncio.to_thread(
                                 self.db.insert_video_pulse, uid, succeeded_items
                             )
+                        if (succeeded_items or stat_updates) and hasattr(
+                            self.db, "warm_uid_video_cache"
+                        ):
+                            await asyncio.to_thread(self.db.warm_uid_video_cache, uid)
 
                         if batch_errors:
                             logger.warning(

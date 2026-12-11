@@ -5,6 +5,7 @@
  */
 
 const BOOT_STORAGE_KEY = "bilipulse_boot_v1";
+const BOOT_ETAG_STORAGE_KEY = "bilipulse_boot_etag_v1";
 const BOOT_MAX_AGE_MS = 24 * 3600 * 1000;
 const IDB_NAME = "bilipulse_cache_v1";
 const IDB_VERSION = 1;
@@ -87,6 +88,29 @@ export function writeBootSnapshot(uid, dashboard, hours = 24) {
 export function clearBootSnapshot() {
   try {
     localStorage.removeItem(BOOT_STORAGE_KEY);
+    localStorage.removeItem(BOOT_ETAG_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function writeBootEtag(url, etag) {
+  const cleanUrl = String(url || "").trim();
+  const cleanEtag = String(etag || "").trim();
+  if (!cleanUrl || !cleanEtag) return;
+  try {
+    localStorage.setItem(
+      BOOT_ETAG_STORAGE_KEY,
+      JSON.stringify({ url: cleanUrl, etag: cleanEtag })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearBootEtag() {
+  try {
+    localStorage.removeItem(BOOT_ETAG_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
@@ -264,4 +288,5 @@ export function setCachedEtagEntry(url, etag, data) {
 
 export function clearCachedEtags() {
   etagMemoryCache.clear();
+  clearBootEtag();
 }

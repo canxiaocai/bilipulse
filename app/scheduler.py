@@ -58,6 +58,11 @@ class SchedulerManager:
             self._started = True
         self.reschedule()
 
+        if hasattr(self.db, "warm_hot_caches"):
+            self.spawn_background_task(
+                self._safe_warm_hot_caches(),
+                name="startup_hot_cache_warm",
+            )
         if hasattr(self.db, "prune_old_snapshots"):
             self.spawn_background_task(
                 self._safe_prune_snapshots(),
@@ -119,6 +124,18 @@ class SchedulerManager:
                 raise
             except Exception:
                 logger.exception("Startup crawl task failed for UID %s", uid)
+
+    async def _safe_warm_hot_caches(self) -> None:
+        if not hasattr(self.db, "warm_hot_caches"):
+            return
+        try:
+            warmed = await asyncio.to_thread(self.db.warm_hot_caches)
+            if warmed > 0:
+                logger.info("Warmed in-memory hot read caches for %d account(s)", warmed)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Startup hot cache warming failed")
 
     async def _safe_prune_snapshots(self) -> None:
         if not hasattr(self.db, "prune_old_snapshots"):

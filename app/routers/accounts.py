@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import hashlib
 import json
 import sqlite3
@@ -12,13 +13,12 @@ from app.auth import require_admin
 from app.models import (
     AccountCreate,
     AccountReorderRequest,
-    AccountSummary,
     AccountsListOut,
     AccountUpdate,
 )
 
 router = APIRouter(prefix="/api", tags=["accounts"])
-ACCOUNTS_CACHE_TTL_SEC = 15.0
+ACCOUNTS_CACHE_TTL_SEC = 60.0
 _ACCOUNTS_CACHE_INIT_LOCK = threading.Lock()
 
 
@@ -64,6 +64,7 @@ def _build_accounts_response(
     json_bytes: bytes,
     etag: str,
     *,
+    gzip_bytes: Optional[bytes] = None,
     revision: Optional[int] = None,
 ) -> Response:
     headers = {
@@ -78,6 +79,10 @@ def _build_accounts_response(
             headers["X-Data-Revision"] = str(event_bus.revision)
     if _etag_matches(request, etag):
         return Response(status_code=304, headers=headers)
+    if gzip_bytes is not None and "gzip" in request.headers.get("accept-encoding", "").lower():
+        headers["Content-Encoding"] = "gzip"
+        headers["Vary"] = "Accept-Encoding"
+        return Response(content=gzip_bytes, media_type="application/json", headers=headers)
     return Response(content=json_bytes, media_type="application/json", headers=headers)
 
 
@@ -120,10 +125,10 @@ async def list_accounts(request: Request) -> Response:
     with cache_lock:
         cached = cache.get("entry")
         if cached is not None:
-            cached_stamp, cached_at, cached_bytes, cached_etag = cached
+            cached_stamp, cached_at, cached_bytes, cached_gzip, cached_etag = cached
             if cached_stamp == stamp and (now_mono - cached_at) < ACCOUNTS_CACHE_TTL_SEC:
                 return _build_accounts_response(
-                    request, cached_bytes, cached_etag, revision=rev_before
+                    request, cached_bytes, cached_etag, gzip_bytes=cached_gzip, revision=rev_before
                 )
 
     def _load() -> tuple[str, list[dict[str, Any]]]:
@@ -133,11 +138,12 @@ async def list_accounts(request: Request) -> Response:
             return active_uid, accounts
 
     active_uid, accounts = await asyncio.to_thread(_load)
-    result = AccountsListOut(
-        active_uid=active_uid,
-        accounts=[AccountSummary(**a) for a in accounts],
-    )
-    json_bytes = result.model_dump_json().encode("utf-8")
+    json_bytes = json.dumps(
+        {"active_uid": active_uid, "accounts": accounts},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    gzip_bytes = gzip.compress(json_bytes, compresslevel=5) if len(json_bytes) >= 512 else None
     etag = f'W/"{hashlib.blake2b(json_bytes, digest_size=10).hexdigest()}"'
     end_ver = (
         db.get_accounts_version()
@@ -146,8 +152,10 @@ async def list_accounts(request: Request) -> Response:
     )
     if (end_ver, crawl_service.crawling_uid or "") == stamp:
         with cache_lock:
-            cache["entry"] = (stamp, time.monotonic(), json_bytes, etag)
-    return _build_accounts_response(request, json_bytes, etag, revision=rev_before)
+            cache["entry"] = (stamp, time.monotonic(), json_bytes, gzip_bytes, etag)
+    return _build_accounts_response(
+        request, json_bytes, etag, gzip_bytes=gzip_bytes, revision=rev_before
+    )
 
 
 def _schedule_account_bootstrap(

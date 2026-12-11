@@ -1,3 +1,4 @@
+from array import array
 import bisect
 from collections import OrderedDict
 import json
@@ -32,11 +33,14 @@ _SQLITE_CHUNK_SIZE = 500
 
 # Tuned for low-RAM / rotational-HDD deployments where OS page cache is frequently evicted:
 # keep a small bounded pool of persistent read connections so hot B-tree pages stay in
-# process-private SQLite cache (~16 MiB on the primary LIFO connection, <=32 MiB peak).
-DEFAULT_READ_POOL_SIZE = max(1, min(8, int(os.getenv("BILI_SQLITE_READ_POOL_SIZE", "2") or 2)))
+# process-private SQLite cache (~32 MiB peak across pool) while allowing concurrent reads.
+DEFAULT_READ_POOL_SIZE = max(1, min(8, int(os.getenv("BILI_SQLITE_READ_POOL_SIZE", "4") or 4)))
 DEFAULT_READ_CACHE_KB = max(
-    2000, min(65536, int(os.getenv("BILI_SQLITE_READ_CACHE_KB", "16000") or 16000))
+    2000, min(65536, int(os.getenv("BILI_SQLITE_READ_CACHE_KB", "8000") or 8000))
 )
+HOT_SNAP_SERIES_MAX_UIDS = 48
+HOT_VIDEOS_CACHE_MAX_UIDS = 48
+_NONE_I64 = -(1 << 63)
 LAUNCH_PROFILE_HORIZON_HOURS = 72
 LAUNCH_PROFILE_SETTLE_PAD_SEC = 10800
 LAUNCH_PROFILE_MAX_GAP_SEC = 900
@@ -356,6 +360,30 @@ _NUMERIC_SETTING_BOUNDS: dict[str, int] = {
 }
 
 
+class _UidSnapSeries:
+    """Compact in-memory account snapshot series for sub-millisecond chart & daily-delta queries."""
+
+    __slots__ = ("ver", "ts_arr", "id_arr", "fc_arr", "ov_arr", "iso_list", "latest_two")
+
+    def __init__(
+        self,
+        ver: tuple[int, int],
+        ts_arr: array,
+        id_arr: array,
+        fc_arr: array,
+        ov_arr: array,
+        iso_list: list[str],
+        latest_two: tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]],
+    ) -> None:
+        self.ver = ver
+        self.ts_arr = ts_arr
+        self.id_arr = id_arr
+        self.fc_arr = fc_arr
+        self.ov_arr = ov_arr
+        self.iso_list = iso_list
+        self.latest_two = latest_two
+
+
 class Database:
     """SQLite persistence layer for settings, video cache, and crawl snapshots."""
 
@@ -376,12 +404,22 @@ class Database:
         self._closed = False
         self._write_version = 0
         self._global_version = 0
+        self._settings_version = 0
         self._accounts_version = 0
         self._uid_versions: dict[str, int] = {}
+        self._uid_snap_versions: dict[str, int] = {}
+        self._uid_videos_versions: dict[str, int] = {}
         self._bvid_versions: OrderedDict[str, int] = OrderedDict()
         self._bvid_uid_map: OrderedDict[str, str] = OrderedDict()
         self._launch_profile_cache: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
         self._launch_profile_lock = threading.Lock()
+        self._hot_cache_lock = threading.RLock()
+        self._settings_cache: Optional[tuple[int, dict[str, str]]] = None
+        self._accounts_rows_cache: Optional[tuple[tuple[int, int], list[dict[str, Any]]]] = None
+        self._uid_snap_series_cache: OrderedDict[str, _UidSnapSeries] = OrderedDict()
+        self._uid_videos_cache: OrderedDict[
+            str, tuple[tuple[int, int], list[dict[str, Any]], list[int], list[int], list[int]]
+        ] = OrderedDict()
         self._write_version_lock = threading.Lock()
         self._write_lock = threading.RLock()
         self.init_schema()
@@ -411,19 +449,30 @@ class Database:
     def _bump_write_version(self) -> None:
         with self._write_version_lock:
             self._write_version += 1
+            self._settings_version += 1
+
+    def _clear_hot_caches(self) -> None:
+        with self._hot_cache_lock:
+            self._settings_cache = None
+            self._accounts_rows_cache = None
+            self._uid_snap_series_cache.clear()
+            self._uid_videos_cache.clear()
 
     def _mark_global_dirty(self) -> None:
         with self._write_version_lock:
             self._write_version += 1
             self._global_version += 1
+            self._settings_version += 1
             self._accounts_version += 1
         with self._launch_profile_lock:
             self._launch_profile_cache.clear()
+        self._clear_hot_caches()
 
     def _mark_accounts_dirty(self, uid: Optional[str] = None) -> None:
         clean_uid = (uid or "").strip()
         with self._write_version_lock:
             self._write_version += 1
+            self._settings_version += 1
             self._accounts_version += 1
             if clean_uid:
                 self._uid_versions[clean_uid] = self._uid_versions.get(clean_uid, 0) + 1
@@ -435,14 +484,27 @@ class Database:
         bvids: Optional[Iterable[str]] = None,
         removed_bvids: Optional[Iterable[str]] = None,
         accounts: bool = False,
+        snapshots: bool = False,
+        videos: bool = True,
+        settings: bool = False,
     ) -> None:
         clean_uid = (uid or "").strip()
         with self._write_version_lock:
             self._write_version += 1
             if accounts:
                 self._accounts_version += 1
+            if settings:
+                self._settings_version += 1
             if clean_uid:
                 self._uid_versions[clean_uid] = self._uid_versions.get(clean_uid, 0) + 1
+                if snapshots:
+                    self._uid_snap_versions[clean_uid] = (
+                        self._uid_snap_versions.get(clean_uid, 0) + 1
+                    )
+                if videos:
+                    self._uid_videos_versions[clean_uid] = (
+                        self._uid_videos_versions.get(clean_uid, 0) + 1
+                    )
             if bvids:
                 for raw_bvid in bvids:
                     b = str(raw_bvid or "").strip()
@@ -477,6 +539,7 @@ class Database:
         uids: Optional[Iterable[str]] = None,
         accounts: bool = False,
     ) -> None:
+        has_uid_scope = False
         with self._write_version_lock:
             self._write_version += 1
             if accounts:
@@ -485,7 +548,9 @@ class Database:
                 for raw_uid in uids:
                     u = str(raw_uid or "").strip()
                     if u:
+                        has_uid_scope = True
                         self._uid_versions[u] = self._uid_versions.get(u, 0) + 1
+                        self._uid_videos_versions[u] = self._uid_videos_versions.get(u, 0) + 1
             for raw_bvid in bvids:
                 b = str(raw_bvid or "").strip()
                 if not b:
@@ -498,6 +563,9 @@ class Database:
                 evicted = True
             if evicted:
                 self._global_version += 1
+        if not has_uid_scope:
+            with self._hot_cache_lock:
+                self._uid_videos_cache.clear()
 
     def _purge_bvid_caches(
         self, bvids: Iterable[str], *, uid: Optional[str] = None
@@ -550,9 +618,248 @@ class Database:
         with self._write_version_lock:
             return (self._global_version, self._uid_versions.get(u, 0))
 
+    def get_uid_snap_version(self, uid: str) -> tuple[int, int]:
+        u = str(uid or "").strip()
+        with self._write_version_lock:
+            return (self._global_version, self._uid_snap_versions.get(u, 0))
+
+    def get_uid_videos_version(self, uid: str) -> tuple[int, int]:
+        u = str(uid or "").strip()
+        with self._write_version_lock:
+            return (self._global_version, self._uid_videos_versions.get(u, 0))
+
+    def get_settings_version(self) -> int:
+        with self._write_version_lock:
+            return self._settings_version
+
     def get_accounts_version(self) -> tuple[int, int]:
         with self._write_version_lock:
             return (self._global_version, self._accounts_version)
+
+    def _get_all_settings_cached(self) -> dict[str, str]:
+        ver = self.get_settings_version()
+        with self._hot_cache_lock:
+            cached = self._settings_cache
+            if cached is not None and cached[0] == ver:
+                return cached[1]
+        with self.read_connection() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        result = dict(DEFAULT_SETTINGS)
+        for row in rows:
+            result[row["key"]] = row["value"]
+        end_ver = self.get_settings_version()
+        if end_ver == ver:
+            with self._hot_cache_lock:
+                self._settings_cache = (ver, result)
+        return result
+
+    def _get_monitored_accounts_cached(self) -> list[dict[str, Any]]:
+        ver = self.get_accounts_version()
+        with self._hot_cache_lock:
+            cached = self._accounts_rows_cache
+            if cached is not None and cached[0] == ver:
+                return cached[1]
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM monitored_accounts ORDER BY sort_order ASC, created_at ASC"
+            ).fetchall()
+        items = [dict(r) for r in rows]
+        end_ver = self.get_accounts_version()
+        if end_ver == ver:
+            with self._hot_cache_lock:
+                self._accounts_rows_cache = (ver, items)
+        return items
+
+    def _get_uid_snap_series(self, uid: str) -> _UidSnapSeries:
+        clean_uid = str(uid or "").strip()
+        if not clean_uid:
+            return _UidSnapSeries(
+                (0, 0), array("q"), array("q"), array("q"), array("q"), [], (None, None)
+            )
+        ver = self.get_uid_snap_version(clean_uid)
+        with self._hot_cache_lock:
+            cached = self._uid_snap_series_cache.get(clean_uid)
+            if cached is not None and cached.ver == ver:
+                self._uid_snap_series_cache.move_to_end(clean_uid)
+                return cached
+
+        with self.read_connection() as conn:
+            cur = conn.cursor()
+            cur.row_factory = None
+            # Forward scan of idx_snapshots_uid_ts_cover (zero temp sort!)
+            desc_rows = cur.execute(
+                """
+                SELECT collected_at_ts, id, follower_count, online_viewers_total, collected_at
+                FROM account_snapshots
+                WHERE uid = ?
+                ORDER BY collected_at_ts DESC, id DESC
+                """,
+                (clean_uid,),
+            ).fetchall()
+            latest_rows = conn.execute(
+                """
+                SELECT * FROM account_snapshots
+                WHERE uid = ?
+                ORDER BY collected_at_ts DESC, id DESC
+                LIMIT 2
+                """,
+                (clean_uid,),
+            ).fetchall()
+
+        latest_items = [self._row_to_snapshot(r) for r in latest_rows]
+        latest_two: tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]] = (
+            latest_items[0] if len(latest_items) >= 1 else None,
+            latest_items[1] if len(latest_items) >= 2 else None,
+        )
+
+        ts_arr = array("q")
+        id_arr = array("q")
+        fc_arr = array("q")
+        ov_arr = array("q")
+        iso_list: list[str] = []
+        none_i64 = _NONE_I64
+        for row in reversed(desc_rows):
+            ts_arr.append(int(row[0] or 0))
+            id_arr.append(int(row[1] or 0))
+            fc_val = row[2]
+            ov_val = row[3]
+            fc_arr.append(none_i64 if fc_val is None else int(fc_val))
+            ov_arr.append(none_i64 if ov_val is None else int(ov_val))
+            iso_list.append(str(row[4] or ""))
+
+        series = _UidSnapSeries(ver, ts_arr, id_arr, fc_arr, ov_arr, iso_list, latest_two)
+        end_ver = self.get_uid_snap_version(clean_uid)
+        if end_ver == ver:
+            with self._hot_cache_lock:
+                self._uid_snap_series_cache[clean_uid] = series
+                self._uid_snap_series_cache.move_to_end(clean_uid)
+                while len(self._uid_snap_series_cache) > HOT_SNAP_SERIES_MAX_UIDS:
+                    self._uid_snap_series_cache.popitem(last=False)
+        return series
+
+    def _get_uid_videos_cached(
+        self, uid: str
+    ) -> tuple[list[dict[str, Any]], list[int], list[int], list[int]]:
+        """Return cached (raw_rows, online_play_order, play_online_order, online_pubdate_order) for uid."""
+        clean_uid = str(uid or "").strip()
+        if not clean_uid:
+            return ([], [], [], [])
+        ver = self.get_uid_videos_version(clean_uid)
+        with self._hot_cache_lock:
+            cached = self._uid_videos_cache.get(clean_uid)
+            if cached is not None and cached[0] == ver:
+                self._uid_videos_cache.move_to_end(clean_uid)
+                return cached[1], cached[2], cached[3], cached[4]
+
+        select_cols = """
+            bvid, uid, aid, title, pic, pubdate, duration, play_count,
+            play_count_7d, play_count_7d_ts, play_count_7d_locked,
+            like_count, coin_count, tid, tid_v2, stats_synced_at,
+            CASE
+                WHEN json_valid(cids_json) THEN COALESCE(json_array_length(cids_json), 0)
+                ELSE 0
+            END AS cid_len,
+            last_online_count, last_online_raw, last_checked_at
+        """
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {select_cols}
+                FROM videos
+                WHERE uid = ?
+                """,
+                (clean_uid,),
+            ).fetchall()
+
+        raw_items: list[dict[str, Any]] = []
+        for r in rows:
+            tid_val = int(r["tid"] or 0)
+            tid_v2_val = int(r["tid_v2"] or 0)
+            zone = resolve_video_zone(tid_val, tid_v2_val)
+            raw_items.append(
+                {
+                    "bvid": r["bvid"],
+                    "uid": r["uid"],
+                    "aid": r["aid"],
+                    "title": r["title"],
+                    "pic": r["pic"],
+                    "pubdate": int(r["pubdate"] or 0),
+                    "duration": r["duration"],
+                    "play_count": int(r["play_count"] or 0),
+                    "_stored_play_7d": r["play_count_7d"],
+                    "_stored_play_7d_ts": int(r["play_count_7d_ts"] or 0),
+                    "_stored_play_7d_locked": int(r["play_count_7d_locked"] or 0),
+                    "like_count": r["like_count"],
+                    "coin_count": r["coin_count"],
+                    "tid": tid_val,
+                    "tid_v2": tid_v2_val,
+                    "zone_primary": zone["zone_primary"],
+                    "zone_sub": zone["zone_sub"],
+                    "zone_version": zone["zone_version"],
+                    "stats_synced_at": r["stats_synced_at"],
+                    "cid_count": max(1, int(r["cid_len"] or 0)),
+                    "last_online_count": int(r["last_online_count"] or 0),
+                    "last_online_raw": r["last_online_raw"],
+                    "last_checked_at": r["last_checked_at"],
+                }
+            )
+
+        idxs = list(range(len(raw_items)))
+        online_play_order = sorted(
+            idxs,
+            key=lambda i: (raw_items[i]["last_online_count"], raw_items[i]["play_count"]),
+            reverse=True,
+        )
+        play_online_order = sorted(
+            idxs,
+            key=lambda i: (raw_items[i]["play_count"], raw_items[i]["last_online_count"]),
+            reverse=True,
+        )
+        online_pubdate_order = sorted(
+            idxs,
+            key=lambda i: (raw_items[i]["last_online_count"], raw_items[i]["pubdate"]),
+            reverse=True,
+        )
+
+        end_ver = self.get_uid_videos_version(clean_uid)
+        if end_ver == ver:
+            with self._hot_cache_lock:
+                self._uid_videos_cache[clean_uid] = (
+                    ver,
+                    raw_items,
+                    online_play_order,
+                    play_online_order,
+                    online_pubdate_order,
+                )
+                self._uid_videos_cache.move_to_end(clean_uid)
+                while len(self._uid_videos_cache) > HOT_VIDEOS_CACHE_MAX_UIDS:
+                    self._uid_videos_cache.popitem(last=False)
+        return raw_items, online_play_order, play_online_order, online_pubdate_order
+
+    def warm_uid_video_cache(self, uid: str) -> None:
+        """Warm the per-UID lightweight dashboard videos cache in memory."""
+        clean_uid = str(uid or "").strip()
+        if not clean_uid:
+            return
+        with self.read_session():
+            self._get_uid_videos_cached(clean_uid)
+
+    def warm_hot_caches(self, uids: Optional[list[str]] = None) -> int:
+        """Warm settings, accounts, snapshot series, and video caches for instant read latency."""
+        warmed = 0
+        with self.read_session():
+            self._get_all_settings_cached()
+            accounts = self._get_monitored_accounts_cached()
+            target_uids = (
+                [str(u).strip() for u in uids if str(u).strip()]
+                if uids is not None
+                else [str(a["uid"]).strip() for a in accounts if str(a.get("uid") or "").strip()]
+            )
+            for u in target_uids[:HOT_SNAP_SERIES_MAX_UIDS]:
+                self._get_uid_snap_series(u)
+                self._get_uid_videos_cached(u)
+                warmed += 1
+        return warmed
 
     def _evict_launch_profiles(self, bvids: Iterable[str]) -> None:
         with self._launch_profile_lock:
@@ -744,21 +1051,22 @@ class Database:
     @classmethod
     def _record_monitoring_started_ts(
         cls, conn: sqlite3.Connection, uid: str, candidate_ts: int, now: str
-    ) -> None:
+    ) -> bool:
         clean_uid = str(uid or "").strip()
         ts_val = int(candidate_ts or 0)
         if not clean_uid or ts_val <= 0:
-            return
+            return False
         key = f"monitoring_started_ts_{clean_uid}"
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         if row is not None:
             try:
                 existing = int(str(row["value"]).strip())
                 if 0 < existing <= ts_val:
-                    return
+                    return False
             except (ValueError, TypeError):
                 pass
         cls._upsert_setting(conn, key, str(ts_val), now)
+        return True
 
     @staticmethod
     def _read_monitoring_started_ts(
@@ -1617,12 +1925,7 @@ class Database:
         cls._upsert_setting(conn, "global_cookie_migrated_v1", "1", now)
 
     def get_all_settings(self) -> dict[str, str]:
-        with self.read_connection() as conn:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
-        result = dict(DEFAULT_SETTINGS)
-        for row in rows:
-            result[row["key"]] = row["value"]
-        return result
+        return dict(self._get_all_settings_cached())
 
     def resolve_dashboard_uid(self, uid: Optional[str] = None) -> str:
         """Resolve account UID for read/dashboard endpoints.
@@ -1632,45 +1935,28 @@ class Database:
         (``sort_order ASC, created_at ASC``), or ``""`` when no accounts exist.
         """
         requested = (uid or "").strip()
-        with self.read_connection() as conn:
-            if requested:
-                row = conn.execute(
-                    "SELECT uid FROM monitored_accounts WHERE uid = ?",
-                    (requested,),
-                ).fetchone()
-                if row is not None:
-                    return str(row["uid"]).strip()
+        accounts = self._get_monitored_accounts_cached()
+        if requested:
+            for acc in accounts:
+                if str(acc.get("uid") or "").strip() == requested:
+                    return requested
 
-            first = conn.execute(
-                "SELECT uid FROM monitored_accounts ORDER BY sort_order ASC, created_at ASC LIMIT 1"
-            ).fetchone()
-            if first is not None:
-                return str(first["uid"]).strip()
+        if accounts:
+            return str(accounts[0].get("uid") or "").strip()
 
-            if uid is None:
-                legacy = conn.execute(
-                    "SELECT value FROM settings WHERE key = 'uid'"
-                ).fetchone()
-                if legacy is not None:
-                    return str(legacy["value"]).strip()
-            return ""
+        if uid is None:
+            return str(self._get_all_settings_cached().get("uid", "")).strip()
+        return ""
 
     def get_public_settings(self, uid: Optional[str] = None) -> dict[str, Any]:
-        with self.read_connection() as conn:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
-            raw = dict(DEFAULT_SETTINGS)
-            for row in rows:
-                raw[row["key"]] = row["value"]
-
-            target_uid = (uid if uid is not None else raw.get("uid", "")).strip()
-            acc_row = (
-                conn.execute(
-                    "SELECT * FROM monitored_accounts WHERE uid = ?", (target_uid,)
-                ).fetchone()
-                if target_uid
-                else None
-            )
-            account = dict(acc_row) if acc_row is not None else None
+        raw = self._get_all_settings_cached()
+        target_uid = (uid if uid is not None else raw.get("uid", "")).strip()
+        account: Optional[dict[str, Any]] = None
+        if target_uid:
+            for acc in self._get_monitored_accounts_cached():
+                if str(acc.get("uid") or "").strip() == target_uid:
+                    account = acc
+                    break
 
         global_cookie = raw.get("cookie", "").strip()
         effective_cookie = (
@@ -1833,24 +2119,19 @@ class Database:
         return self.get_public_settings()
 
     def get_setting(self, key: str, default: str = "") -> str:
-        with self.read_connection() as conn:
-            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else default
+        return self._get_all_settings_cached().get(key, default)
 
     def get_effective_cookie(self, uid: Optional[str] = None) -> str:
         """Return account-specific cookie override if set, otherwise the global cookie."""
         clean_uid = str(uid or "").strip()
-        with self.read_connection() as conn:
-            if clean_uid:
-                acc_row = conn.execute(
-                    "SELECT cookie FROM monitored_accounts WHERE uid = ?", (clean_uid,)
-                ).fetchone()
-                if acc_row is not None:
-                    acc_cookie = (acc_row["cookie"] or "").strip()
+        if clean_uid:
+            for acc in self._get_monitored_accounts_cached():
+                if str(acc.get("uid") or "").strip() == clean_uid:
+                    acc_cookie = (acc.get("cookie") or "").strip()
                     if acc_cookie:
                         return acc_cookie
-            row = conn.execute("SELECT value FROM settings WHERE key = 'cookie'").fetchone()
-        return row["value"].strip() if row else ""
+                    break
+        return self._get_all_settings_cached().get("cookie", "").strip()
 
     def get_account(self, uid: str) -> Optional[dict[str, Any]]:
         clean_uid = str(uid or "").strip()
@@ -1870,20 +2151,11 @@ class Database:
         return [dict(r) for r in rows]
 
     def get_enabled_accounts(self) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM monitored_accounts WHERE enabled = 1 ORDER BY sort_order ASC, created_at ASC"
-            ).fetchall()
-            if rows:
-                return [dict(r) for r in rows]
-            # Fallback if monitored_accounts is empty (e.g. unmigrated edge case)
-            any_acc = conn.execute("SELECT 1 FROM monitored_accounts LIMIT 1").fetchone()
-            if any_acc is not None:
-                return []
-            setting_rows = conn.execute(
-                "SELECT key, value FROM settings WHERE key IN ('uid', 'enabled', 'account_name', 'account_face', 'cookie')"
-            ).fetchall()
-        vals = {r["key"]: r["value"] for r in setting_rows}
+        all_accounts = self._get_monitored_accounts_cached()
+        if all_accounts:
+            return [dict(a) for a in all_accounts if a.get("enabled")]
+        # Fallback if monitored_accounts is empty (e.g. unmigrated edge case)
+        vals = self._get_all_settings_cached()
         uid = vals.get("uid", "").strip()
         enabled = vals.get("enabled", "true").lower() == "true"
         if uid and enabled:
@@ -1900,41 +2172,58 @@ class Database:
         return []
 
     def get_accounts_summary(self, crawling_uid: Optional[str] = None) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            acc_rows = conn.execute(
-                "SELECT * FROM monitored_accounts ORDER BY sort_order ASC, created_at ASC"
-            ).fetchall()
-            if not acc_rows:
-                return []
+        acc_rows = self._get_monitored_accounts_cached()
+        if not acc_rows:
+            return []
 
-            cookie_row = conn.execute(
-                "SELECT value FROM settings WHERE key = 'cookie'"
-            ).fetchone()
-            global_cookie = cookie_row["value"].strip() if cookie_row is not None else ""
+        global_cookie = self._get_all_settings_cached().get("cookie", "").strip()
+        vid_counts: dict[str, int] = {}
+        missing_vid_uids: list[str] = []
+        snaps_by_uid: dict[str, list[dict[str, Any]]] = {}
+        missing_snap_uids: list[str] = []
 
-            vid_counts = {
-                r["uid"]: int(r["cnt"])
-                for r in conn.execute(
-                    "SELECT uid, COUNT(*) AS cnt FROM videos GROUP BY uid"
-                ).fetchall()
-            }
+        for acc_row in acc_rows:
+            acc_uid = str(acc_row["uid"]).strip()
+            v_ver = self.get_uid_videos_version(acc_uid)
+            s_ver = self.get_uid_snap_version(acc_uid)
+            with self._hot_cache_lock:
+                v_cached = self._uid_videos_cache.get(acc_uid)
+                s_cached = self._uid_snap_series_cache.get(acc_uid)
+            if v_cached is not None and v_cached[0] == v_ver:
+                vid_counts[acc_uid] = len(v_cached[1])
+            else:
+                missing_vid_uids.append(acc_uid)
+            if s_cached is not None and s_cached.ver == s_ver:
+                l0, l1 = s_cached.latest_two
+                pair = [x for x in (l0, l1) if x is not None]
+                if pair:
+                    snaps_by_uid[acc_uid] = pair
+            else:
+                missing_snap_uids.append(acc_uid)
 
-            snaps_by_uid: dict[str, list[dict[str, Any]]] = {}
-            for acc_row in acc_rows:
-                acc_uid = acc_row["uid"]
-                snap_rows = conn.execute(
-                    """
-                    SELECT id, uid, collected_at, collected_at_ts, follower_count,
-                           online_viewers_total, video_count, status
-                    FROM account_snapshots
-                    WHERE uid = ?
-                    ORDER BY collected_at_ts DESC, id DESC
-                    LIMIT 2
-                    """,
-                    (acc_uid,),
-                ).fetchall()
-                if snap_rows:
-                    snaps_by_uid[acc_uid] = [dict(r) for r in snap_rows]
+        if missing_vid_uids or missing_snap_uids:
+            with self.read_connection() as conn:
+                if missing_vid_uids:
+                    placeholders = ",".join("?" for _ in missing_vid_uids)
+                    for r in conn.execute(
+                        f"SELECT uid, COUNT(*) AS cnt FROM videos WHERE uid IN ({placeholders}) GROUP BY uid",
+                        missing_vid_uids,
+                    ).fetchall():
+                        vid_counts[str(r["uid"])] = int(r["cnt"])
+                for acc_uid in missing_snap_uids:
+                    snap_rows = conn.execute(
+                        """
+                        SELECT id, uid, collected_at, collected_at_ts, follower_count,
+                               online_viewers_total, video_count, status
+                        FROM account_snapshots
+                        WHERE uid = ?
+                        ORDER BY collected_at_ts DESC, id DESC
+                        LIMIT 2
+                        """,
+                        (acc_uid,),
+                    ).fetchall()
+                    if snap_rows:
+                        snaps_by_uid[acc_uid] = [dict(r) for r in snap_rows]
 
         summaries: list[dict[str, Any]] = []
         for acc_row in acc_rows:
@@ -3158,76 +3447,33 @@ class Database:
         top_limit: Optional[int] = None,
         now_ts: Optional[int] = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Fetch lightweight dashboard video rows (no cids_json Python parsing) with optional dual-board top-N cap."""
+        """Fetch lightweight dashboard video rows from in-memory cache with optional dual-board top-N cap."""
         effective_now_ts = int(now_ts if now_ts is not None else time.time())
-        select_cols = """
-            bvid, uid, aid, title, pic, pubdate, duration, play_count,
-            play_count_7d, play_count_7d_ts, play_count_7d_locked,
-            like_count, coin_count, tid, tid_v2, stats_synced_at,
-            CASE
-                WHEN json_valid(cids_json) THEN COALESCE(json_array_length(cids_json), 0)
-                ELSE 0
-            END AS cid_len,
-            last_online_count, last_online_raw, last_checked_at
-        """
-        with self.read_connection() as conn:
-            if top_limit is not None:
-                total_row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM videos WHERE uid = ?", (uid,)
-                ).fetchone()
-                total_videos = int(total_row["cnt"]) if total_row else 0
-                if top_limit <= 0 or total_videos == 0:
-                    return ([], total_videos)
-                online_rows = conn.execute(
-                    f"""
-                    SELECT {select_cols}
-                    FROM videos
-                    WHERE uid = ?
-                    ORDER BY last_online_count DESC, play_count DESC
-                    LIMIT ?
-                    """,
-                    (uid, top_limit),
-                ).fetchall()
-                play_rows = conn.execute(
-                    f"""
-                    SELECT {select_cols}
-                    FROM videos
-                    WHERE uid = ?
-                    ORDER BY play_count DESC, last_online_count DESC
-                    LIMIT ?
-                    """,
-                    (uid, top_limit),
-                ).fetchall()
-                seen_bvids: set[str] = set()
-                rows: list[sqlite3.Row] = []
-                for r in (*online_rows, *play_rows):
-                    bvid = r["bvid"]
-                    if bvid not in seen_bvids:
-                        seen_bvids.add(bvid)
-                        rows.append(r)
-            else:
-                rows = conn.execute(
-                    f"""
-                    SELECT {select_cols}
-                    FROM videos
-                    WHERE uid = ?
-                    ORDER BY last_online_count DESC, pubdate DESC
-                    """,
-                    (uid,),
-                ).fetchall()
-                total_videos = len(rows)
+        raw_items, online_play_order, play_online_order, online_pubdate_order = (
+            self._get_uid_videos_cached(uid)
+        )
+        total_videos = len(raw_items)
+        if top_limit is not None:
+            if top_limit <= 0 or total_videos == 0:
+                return ([], total_videos)
+            seen_idxs: set[int] = set()
+            selected_idxs: list[int] = []
+            for idx in (*online_play_order[:top_limit], *play_online_order[:top_limit]):
+                if idx not in seen_idxs:
+                    seen_idxs.add(idx)
+                    selected_idxs.append(idx)
+        else:
+            selected_idxs = online_pubdate_order
 
         items: list[dict[str, Any]] = []
-        for r in rows:
-            tid_val = int(r["tid"] or 0)
-            tid_v2_val = int(r["tid_v2"] or 0)
-            zone = resolve_video_zone(tid_val, tid_v2_val)
+        for idx in selected_idxs:
+            r = raw_items[idx]
             display_7d, status_7d = _resolve_video_play_count_7d_view(
-                pubdate=int(r["pubdate"] or 0),
-                play_count=int(r["play_count"] or 0),
-                stored_play_7d=r["play_count_7d"],
-                stored_play_7d_ts=int(r["play_count_7d_ts"] or 0),
-                stored_locked=int(r["play_count_7d_locked"] or 0),
+                pubdate=r["pubdate"],
+                play_count=r["play_count"],
+                stored_play_7d=r["_stored_play_7d"],
+                stored_play_7d_ts=r["_stored_play_7d_ts"],
+                stored_locked=r["_stored_play_7d_locked"],
                 now_ts=effective_now_ts,
             )
             items.append(
@@ -3244,13 +3490,13 @@ class Database:
                     "play_count_7d_status": status_7d,
                     "like_count": r["like_count"],
                     "coin_count": r["coin_count"],
-                    "tid": tid_val,
-                    "tid_v2": tid_v2_val,
-                    "zone_primary": zone["zone_primary"],
-                    "zone_sub": zone["zone_sub"],
-                    "zone_version": zone["zone_version"],
+                    "tid": r["tid"],
+                    "tid_v2": r["tid_v2"],
+                    "zone_primary": r["zone_primary"],
+                    "zone_sub": r["zone_sub"],
+                    "zone_version": r["zone_version"],
                     "stats_synced_at": r["stats_synced_at"],
-                    "cid_count": max(1, int(r["cid_len"] or 0)),
+                    "cid_count": r["cid_count"],
                     "last_online_count": r["last_online_count"],
                     "last_online_raw": r["last_online_raw"],
                     "last_checked_at": r["last_checked_at"],
@@ -3441,7 +3687,7 @@ class Database:
                 ),
             )
             snapshot_id = int(cur.lastrowid)
-            self._record_monitoring_started_ts(conn, uid, collected_ts, collected_iso)
+            recorded_start = self._record_monitoring_started_ts(conn, uid, collected_ts, collected_iso)
 
             if video_online_items:
                 fallback_plays, fallback_likes = self._resolve_video_snapshot_rows(
@@ -3497,11 +3743,54 @@ class Database:
             self._evict_launch_profiles(stale_profile_bvids)
         if item_bvids:
             self._evict_launch_profiles_in_window(item_bvids, collected_ts)
+        pre_snap_ver = self.get_uid_snap_version(uid)
         self._mark_uid_dirty(
             uid,
             bvids=item_bvids,
             accounts=True,
+            snapshots=True,
+            videos=bool(item_bvids),
+            settings=recorded_start,
         )
+        post_snap_ver = self.get_uid_snap_version(uid)
+        clean_uid = str(uid or "").strip()
+        if clean_uid:
+            new_snap_dict = {
+                "id": snapshot_id,
+                "uid": clean_uid,
+                "collected_at": collected_iso,
+                "collected_at_ts": collected_ts,
+                "follower_count": follower_count,
+                "following_count": following_count,
+                "online_viewers_total": online_viewers_total,
+                "video_count": video_count,
+                "videos_succeeded": videos_succeeded,
+                "extra_metrics": dict(extra_metrics) if isinstance(extra_metrics, dict) else {},
+                "status": status,
+                "error_message": error_message,
+                "duration_ms": duration_ms,
+            }
+            with self._hot_cache_lock:
+                series = self._uid_snap_series_cache.get(clean_uid)
+                if series is not None and series.ver == pre_snap_ver:
+                    if not series.ts_arr or (
+                        collected_ts > series.ts_arr[-1]
+                        or (collected_ts == series.ts_arr[-1] and snapshot_id > series.id_arr[-1])
+                    ):
+                        series.ts_arr.append(collected_ts)
+                        series.id_arr.append(snapshot_id)
+                        series.fc_arr.append(
+                            _NONE_I64 if follower_count is None else int(follower_count)
+                        )
+                        series.ov_arr.append(
+                            _NONE_I64 if online_viewers_total is None else int(online_viewers_total)
+                        )
+                        series.iso_list.append(collected_iso)
+                        series.latest_two = (new_snap_dict, series.latest_two[0])
+                        series.ver = post_snap_ver
+                        self._uid_snap_series_cache.move_to_end(clean_uid)
+                    else:
+                        self._uid_snap_series_cache.pop(clean_uid, None)
         return snapshot_id
 
     def insert_video_pulse(
@@ -3578,6 +3867,8 @@ class Database:
             uid,
             bvids=item_bvids,
             accounts=False,
+            snapshots=False,
+            videos=True,
         )
         return len(pulse_rows)
 
@@ -3741,6 +4032,110 @@ class Database:
         kept = cls._trim_downsampled_indices(must_keep, mandatory, secondary, max_points, head_count)
         return [rows[idx] for idx in kept]
 
+    @classmethod
+    def _downsample_account_snapshots_from_series(
+        cls,
+        series: _UidSnapSeries,
+        start_idx: int,
+        end_idx: int,
+        max_points: Optional[int] = 480,
+    ) -> list[dict[str, Any]]:
+        """Build (and optionally downsample) chart snapshot dicts directly from compact arrays."""
+        total = end_idx - start_idx
+        if total <= 0:
+            return []
+        ts_arr = series.ts_arr
+        fc_arr = series.fc_arr
+        ov_arr = series.ov_arr
+        iso_list = series.iso_list
+        none_i64 = _NONE_I64
+
+        if max_points is None or max_points <= 0 or total <= max_points or max_points < 8:
+            return [
+                {
+                    "collected_at": iso_list[idx],
+                    "collected_at_ts": ts_arr[idx],
+                    "follower_count": None if fc_arr[idx] == none_i64 else fc_arr[idx],
+                    "online_viewers_total": None if ov_arr[idx] == none_i64 else ov_arr[idx],
+                }
+                for idx in range(start_idx, end_idx)
+            ]
+
+        tail_keep = min(48, total // 5, max(2, max_points // 4))
+        head_count = total - tail_keep
+        target_head = max(4, max_points - tail_keep - 10)
+        stride = head_count / target_head
+
+        mandatory: set[int] = {0, total - 1}
+        secondary: set[int] = set()
+        first_f_idx: Optional[int] = None
+        last_f_idx: Optional[int] = None
+        min_f_idx: Optional[int] = None
+        max_f_idx: Optional[int] = None
+        min_f = float("inf")
+        max_f = float("-inf")
+
+        first_o_idx: Optional[int] = None
+        last_o_idx: Optional[int] = None
+        min_o_idx: Optional[int] = None
+        max_o_idx: Optional[int] = None
+        min_o = float("inf")
+        max_o = float("-inf")
+
+        for i in range(total):
+            abs_i = start_idx + i
+            f_val = fc_arr[abs_i]
+            if f_val != none_i64:
+                if first_f_idx is None:
+                    first_f_idx = i
+                last_f_idx = i
+                if f_val < min_f:
+                    min_f = f_val
+                    min_f_idx = i
+                if f_val > max_f:
+                    max_f = f_val
+                    max_f_idx = i
+
+            o_val = ov_arr[abs_i]
+            if o_val != none_i64:
+                if first_o_idx is None:
+                    first_o_idx = i
+                last_o_idx = i
+                if o_val < min_o:
+                    min_o = o_val
+                    min_o_idx = i
+                if o_val > max_o:
+                    max_o = o_val
+                    max_o_idx = i
+
+        for idx in (min_f_idx, max_f_idx, min_o_idx, max_o_idx):
+            if idx is not None:
+                mandatory.add(idx)
+        for idx in (first_f_idx, last_f_idx, first_o_idx, last_o_idx):
+            if idx is not None:
+                secondary.add(idx)
+
+        must_keep: set[int] = set(mandatory) | set(secondary)
+        for k in range(target_head):
+            must_keep.add(min(head_count - 1, round(k * stride)))
+        for i in range(max(0, head_count), total):
+            must_keep.add(i)
+
+        kept = cls._trim_downsampled_indices(must_keep, mandatory, secondary, max_points, head_count)
+        return [
+            {
+                "collected_at": iso_list[start_idx + rel_i],
+                "collected_at_ts": ts_arr[start_idx + rel_i],
+                "follower_count": (
+                    None if fc_arr[start_idx + rel_i] == none_i64 else fc_arr[start_idx + rel_i]
+                ),
+                "online_viewers_total": (
+                    None if ov_arr[start_idx + rel_i] == none_i64 else ov_arr[start_idx + rel_i]
+                ),
+            }
+            for rel_i in kept
+        ]
+
     def get_chart_snapshots(
         self,
         uid: str,
@@ -3748,46 +4143,30 @@ class Database:
         limit: int = 50000,
         max_points: Optional[int] = 480,
     ) -> tuple[list[dict[str, Any]], bool, int]:
-        """Fetch lightweight chart-only snapshot points with optional extrema-preserving downsampling."""
-        params: list[Any] = [uid]
-        where = "WHERE uid = ?"
+        """Fetch lightweight chart-only snapshot points from in-memory series with downsampling."""
+        series = self._get_uid_snap_series(uid)
+        end_idx = len(series.ts_arr)
+        if end_idx == 0:
+            return ([], False, 0)
+
         if since_hours is not None and since_hours > 0:
             cutoff = int(time.time()) - since_hours * 3600
-            where += " AND collected_at_ts >= ?"
-            params.append(cutoff)
-        params.append(limit)
+            start_idx = bisect.bisect_left(series.ts_arr, cutoff)
+        else:
+            start_idx = 0
 
-        with self.read_connection() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT collected_at, collected_at_ts, follower_count, online_viewers_total
-                FROM account_snapshots
-                {where}
-                ORDER BY collected_at_ts DESC, id DESC
-                LIMIT ?
-                """,
-                params,
-            ).fetchall()
+        if end_idx - start_idx > limit:
+            start_idx = end_idx - limit
+            truncated = True
+        else:
+            truncated = (end_idx - start_idx) >= limit
 
-        total_in_window = len(rows)
-        items = [
-            {
-                "collected_at": r["collected_at"],
-                "collected_at_ts": r["collected_at_ts"],
-                "follower_count": r["follower_count"],
-                "online_viewers_total": r["online_viewers_total"],
-            }
-            for r in reversed(rows)
-        ]
-        truncated = total_in_window >= limit
-        if max_points is not None and max_points > 0 and len(items) > max_points:
-            downsampled_items = self._downsample_account_snapshots(items, max_points=max_points)
-            return (
-                downsampled_items,
-                len(downsampled_items) < total_in_window or truncated,
-                total_in_window,
-            )
-        return (items, truncated, total_in_window)
+        total_in_window = end_idx - start_idx
+        items = self._downsample_account_snapshots_from_series(
+            series, start_idx, end_idx, max_points=max_points
+        )
+        downsampled = len(items) < total_in_window or truncated
+        return (items, downsampled, total_in_window)
 
     def get_multi_window_chart_snapshots(
         self,
@@ -3797,67 +4176,36 @@ class Database:
         limit: int = 50000,
         max_points: Optional[int] = 480,
     ) -> dict[str, dict[str, Any]]:
-        """Fetch multiple chart time-windows in a single SQLite index scan."""
+        """Fetch multiple chart time-windows in one in-memory pass."""
         clean_hours = sorted({max(0, int(h)) for h in hours_list})
         if not clean_hours:
             return {}
 
-        need_all = 0 in clean_hours
-        max_window = max(clean_hours)
+        series = self._get_uid_snap_series(uid)
+        end_idx = len(series.ts_arr)
         now_ts = int(time.time())
-        params: list[Any] = [uid]
-        where = "WHERE uid = ?"
-        if not need_all and max_window > 0:
-            params.append(now_ts - max_window * 3600)
-            where += " AND collected_at_ts >= ?"
-        params.append(limit)
-
-        with self.read_connection() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT collected_at, collected_at_ts, follower_count, online_viewers_total
-                FROM account_snapshots
-                {where}
-                ORDER BY collected_at_ts DESC, id DESC
-                LIMIT ?
-                """,
-                params,
-            ).fetchall()
-
-        all_items = [
-            {
-                "collected_at": r["collected_at"],
-                "collected_at_ts": r["collected_at_ts"],
-                "follower_count": r["follower_count"],
-                "online_viewers_total": r["online_viewers_total"],
-            }
-            for r in reversed(rows)
-        ]
-        all_ts = [int(item["collected_at_ts"] or 0) for item in all_items]
-        truncated_root = len(all_items) >= limit
-        oldest_ts = all_ts[0] if all_ts else 0
+        root_start = max(0, end_idx - limit)
+        truncated_root = (end_idx - root_start) >= limit
+        oldest_ts = series.ts_arr[root_start] if end_idx > root_start else 0
+        max_window = max(clean_hours)
 
         result: dict[str, dict[str, Any]] = {}
         for h in clean_hours:
             if h == 0:
-                window_items = all_items
+                start_idx = root_start
                 window_truncated = truncated_root
             else:
                 cutoff = now_ts - h * 3600
-                start_idx = bisect.bisect_left(all_ts, cutoff)
-                window_items = all_items[start_idx:]
+                start_idx = bisect.bisect_left(series.ts_arr, cutoff, root_start, end_idx)
                 window_truncated = truncated_root and (
-                    h == max_window or (bool(all_ts) and oldest_ts >= cutoff)
+                    h == max_window or (end_idx > root_start and oldest_ts >= cutoff)
                 )
 
-            total_in_window = len(window_items)
-            if max_points is not None and max_points > 0 and total_in_window > max_points:
-                snaps = self._downsample_account_snapshots(window_items, max_points=max_points)
-                downsampled = len(snaps) < total_in_window or window_truncated
-            else:
-                snaps = window_items
-                downsampled = window_truncated
-
+            total_in_window = end_idx - start_idx
+            snaps = self._downsample_account_snapshots_from_series(
+                series, start_idx, end_idx, max_points=max_points
+            )
+            downsampled = len(snaps) < total_in_window or window_truncated
             result[str(h)] = {
                 "hours": h,
                 "snapshots": snaps,
@@ -3880,17 +4228,12 @@ class Database:
         return [self._row_to_snapshot(r) for r in rows]
 
     def get_latest_two_snapshots(self, uid: str) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-        items = self.get_recent_snapshots(uid, limit=2)
-        latest = items[0] if len(items) >= 1 else None
-        prev = items[1] if len(items) >= 2 else None
-        return latest, prev
+        series = self._get_uid_snap_series(uid)
+        l0, l1 = series.latest_two
+        return (dict(l0) if l0 is not None else None, dict(l1) if l1 is not None else None)
 
     def count_snapshots(self, uid: str) -> int:
-        with self.read_connection() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM account_snapshots WHERE uid = ?", (uid,)
-            ).fetchone()
-        return int(row["cnt"]) if row else 0
+        return len(self._get_uid_snap_series(uid).ts_arr)
 
     @staticmethod
     def _compute_day_follower_change(
@@ -3975,135 +4318,119 @@ class Database:
         t_today_end = min(t_tomorrow, now_epoch + 1)
         tolerance_sec = 3600
 
-        with self.read_connection() as conn:
-            def _fetch_edge(start_ts: int, end_ts: int, *, latest: bool) -> Optional[sqlite3.Row]:
-                order = "DESC" if latest else "ASC"
-                return conn.execute(
-                    f"""
-                    SELECT id, collected_at_ts, follower_count
-                    FROM account_snapshots
-                    WHERE uid = ?
-                      AND follower_count IS NOT NULL
-                      AND collected_at_ts >= ?
-                      AND collected_at_ts < ?
-                    ORDER BY collected_at_ts {order}, id {order}
-                    LIMIT 1
-                    """,
-                    (uid, start_ts, end_ts),
-                ).fetchone()
+        series = self._get_uid_snap_series(uid)
+        ts_arr = series.ts_arr
+        id_arr = series.id_arr
+        fc_arr = series.fc_arr
+        none_i64 = _NONE_I64
 
-            day_before_last = _fetch_edge(t_day_before, t_yesterday, latest=True)
-            yesterday_last = _fetch_edge(t_yesterday, t_today, latest=True)
-            yesterday_first = (
-                _fetch_edge(t_yesterday, t_today, latest=False)
-                if (yesterday_last is not None and day_before_last is None)
-                else None
-            )
-            today_last = _fetch_edge(t_today, t_today_end, latest=True)
-            today_first = (
-                _fetch_edge(t_today, t_today_end, latest=False)
-                if (today_last is not None and yesterday_last is None)
-                else None
-            )
+        def _fetch_edge(
+            start_ts: int, end_ts: int, *, latest: bool
+        ) -> Optional[tuple[int, int, int]]:
+            lo = bisect.bisect_left(ts_arr, start_ts)
+            hi = bisect.bisect_left(ts_arr, end_ts)
+            if lo >= hi:
+                return None
+            if latest:
+                for idx in range(hi - 1, lo - 1, -1):
+                    fc = fc_arr[idx]
+                    if fc != none_i64:
+                        return (id_arr[idx], ts_arr[idx], fc)
+            else:
+                for idx in range(lo, hi):
+                    fc = fc_arr[idx]
+                    if fc != none_i64:
+                        return (id_arr[idx], ts_arr[idx], fc)
+            return None
 
-            yesterday_same_time: Optional[int] = None
-            yesterday_same_time_at = ""
-            if yesterday_last is not None and today_last is not None:
-                target_ts = int(today_last["collected_at_ts"]) - 86400
-                win_lo = max(t_yesterday, target_ts - tolerance_sec)
-                win_hi = min(t_today - 1, target_ts + tolerance_sec)
-                if win_lo <= win_hi:
-                    before_row: Optional[sqlite3.Row] = None
-                    if target_ts >= win_lo:
-                        b_max = conn.execute(
-                            """
-                            SELECT id, collected_at_ts, follower_count
-                            FROM account_snapshots
-                            WHERE uid = ?
-                              AND follower_count IS NOT NULL
-                              AND collected_at_ts >= ?
-                              AND collected_at_ts <= ?
-                            ORDER BY collected_at_ts DESC, id DESC
-                            LIMIT 1
-                            """,
-                            (uid, win_lo, min(win_hi, target_ts)),
-                        ).fetchone()
-                        if b_max is not None:
-                            before_row = (
-                                conn.execute(
-                                    """
-                                    SELECT id, collected_at_ts, follower_count
-                                    FROM account_snapshots
-                                    WHERE uid = ?
-                                      AND follower_count IS NOT NULL
-                                      AND collected_at_ts = ?
-                                    ORDER BY id ASC
-                                    LIMIT 1
-                                    """,
-                                    (uid, int(b_max["collected_at_ts"])),
-                                ).fetchone()
-                                or b_max
-                            )
+        day_before_last = _fetch_edge(t_day_before, t_yesterday, latest=True)
+        yesterday_last = _fetch_edge(t_yesterday, t_today, latest=True)
+        yesterday_first = (
+            _fetch_edge(t_yesterday, t_today, latest=False)
+            if (yesterday_last is not None and day_before_last is None)
+            else None
+        )
+        today_last = _fetch_edge(t_today, t_today_end, latest=True)
+        today_first = (
+            _fetch_edge(t_today, t_today_end, latest=False)
+            if (today_last is not None and yesterday_last is None)
+            else None
+        )
 
-                    after_row: Optional[sqlite3.Row] = None
-                    if target_ts <= win_hi:
-                        after_row = conn.execute(
-                            """
-                            SELECT id, collected_at_ts, follower_count
-                            FROM account_snapshots
-                            WHERE uid = ?
-                              AND follower_count IS NOT NULL
-                              AND collected_at_ts >= ?
-                              AND collected_at_ts <= ?
-                            ORDER BY collected_at_ts ASC, id ASC
-                            LIMIT 1
-                            """,
-                            (uid, max(win_lo, target_ts), win_hi),
-                        ).fetchone()
+        yesterday_same_time: Optional[int] = None
+        yesterday_same_time_at = ""
+        if yesterday_last is not None and today_last is not None:
+            target_ts = today_last[1] - 86400
+            win_lo = max(t_yesterday, target_ts - tolerance_sec)
+            win_hi = min(t_today - 1, target_ts + tolerance_sec)
+            if win_lo <= win_hi:
+                before_row: Optional[tuple[int, int, int]] = None
+                if target_ts >= win_lo:
+                    b_end = min(win_hi, target_ts)
+                    lo = bisect.bisect_left(ts_arr, win_lo)
+                    hi = bisect.bisect_right(ts_arr, b_end)
+                    b_idx = -1
+                    for idx in range(hi - 1, lo - 1, -1):
+                        if fc_arr[idx] != none_i64:
+                            b_idx = idx
+                            break
+                    if b_idx >= 0:
+                        b_ts = ts_arr[b_idx]
+                        # Among rows at the exact same timestamp b_ts, pick smallest id (ORDER BY id ASC)
+                        best_idx = b_idx
+                        k = b_idx - 1
+                        while k >= lo and ts_arr[k] == b_ts:
+                            if fc_arr[k] != none_i64:
+                                best_idx = k
+                            k -= 1
+                        before_row = (id_arr[best_idx], ts_arr[best_idx], fc_arr[best_idx])
 
-                    matched_row: Optional[sqlite3.Row] = None
-                    if before_row is not None and after_row is not None:
-                        dist_before = abs(int(before_row["collected_at_ts"]) - target_ts)
-                        dist_after = abs(int(after_row["collected_at_ts"]) - target_ts)
-                        matched_row = before_row if dist_before <= dist_after else after_row
-                    else:
-                        matched_row = before_row if before_row is not None else after_row
+                after_row: Optional[tuple[int, int, int]] = None
+                if target_ts <= win_hi:
+                    a_start = max(win_lo, target_ts)
+                    lo = bisect.bisect_left(ts_arr, a_start)
+                    hi = bisect.bisect_right(ts_arr, win_hi)
+                    for idx in range(lo, hi):
+                        if fc_arr[idx] != none_i64:
+                            after_row = (id_arr[idx], ts_arr[idx], fc_arr[idx])
+                            break
 
-                    if matched_row is not None:
-                        matched_ts = int(matched_row["collected_at_ts"])
-                        matched_count = int(matched_row["follower_count"])
-                        baseline: Optional[int] = None
-                        if day_before_last is not None:
-                            baseline = int(day_before_last["follower_count"])
-                        elif (
-                            yesterday_first is not None
-                            and int(matched_row["id"]) != int(yesterday_first["id"])
-                        ):
-                            baseline = int(yesterday_first["follower_count"])
-                        if baseline is not None:
-                            yesterday_same_time = matched_count - baseline
-                            yesterday_same_time_at = datetime.fromtimestamp(
-                                matched_ts, tz=timezone.utc
-                            ).astimezone(BJT_TZ).strftime("%H:%M")
+                matched_row: Optional[tuple[int, int, int]] = None
+                if before_row is not None and after_row is not None:
+                    dist_before = abs(before_row[1] - target_ts)
+                    dist_after = abs(after_row[1] - target_ts)
+                    matched_row = before_row if dist_before <= dist_after else after_row
+                else:
+                    matched_row = before_row if before_row is not None else after_row
+
+                if matched_row is not None:
+                    matched_id, matched_ts, matched_count = matched_row
+                    baseline: Optional[int] = None
+                    if day_before_last is not None:
+                        baseline = day_before_last[2]
+                    elif yesterday_first is not None and matched_id != yesterday_first[0]:
+                        baseline = yesterday_first[2]
+                    if baseline is not None:
+                        yesterday_same_time = matched_count - baseline
+                        yesterday_same_time_at = datetime.fromtimestamp(
+                            matched_ts, tz=timezone.utc
+                        ).astimezone(BJT_TZ).strftime("%H:%M")
 
         yesterday_change: Optional[int] = None
         if yesterday_last is not None:
-            y_end = int(yesterday_last["follower_count"])
+            y_end = yesterday_last[2]
             if day_before_last is not None:
-                yesterday_change = y_end - int(day_before_last["follower_count"])
-            elif (
-                yesterday_first is not None
-                and int(yesterday_first["id"]) != int(yesterday_last["id"])
-            ):
-                yesterday_change = y_end - int(yesterday_first["follower_count"])
+                yesterday_change = y_end - day_before_last[2]
+            elif yesterday_first is not None and yesterday_first[0] != yesterday_last[0]:
+                yesterday_change = y_end - yesterday_first[2]
 
         today_change: Optional[int] = None
         if today_last is not None:
-            t_end = int(today_last["follower_count"])
+            t_end = today_last[2]
             if yesterday_last is not None:
-                today_change = t_end - int(yesterday_last["follower_count"])
-            elif today_first is not None and int(today_first["id"]) != int(today_last["id"]):
-                today_change = t_end - int(today_first["follower_count"])
+                today_change = t_end - yesterday_last[2]
+            elif today_first is not None and today_first[0] != today_last[0]:
+                today_change = t_end - today_first[2]
 
         return {
             "yesterday": yesterday_change,

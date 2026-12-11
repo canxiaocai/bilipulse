@@ -1,4 +1,7 @@
+import asyncio
+import gzip
 import hashlib
+import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,14 +13,21 @@ from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.auth import AdminVerifyRateLimiter, PublicLookupRateLimiter
+from app.auth import (
+    AdminVerifyRateLimiter,
+    PublicLookupRateLimiter,
+    refresh_admin_session_cookie_if_needed,
+)
 from app.bilibili.collectors import CrawlService
 from app.config import STATIC_DIR
 from app.database import Database, db as default_db
 from app.events import LiveEventBus
 from app.routers.accounts import router as accounts_router
 from app.routers.admin import router as admin_router
-from app.routers.dashboard import router as dashboard_router
+from app.routers.dashboard import (
+    assemble_bootstrap_dashboard_sync,
+    router as dashboard_router,
+)
 from app.routers.earnings import router as earnings_router
 from app.routers.settings import router as settings_router
 from app.routers.video_zone import router as video_zone_router
@@ -54,6 +64,33 @@ class _StaticCacheHeadersMiddleware(BaseHTTPMiddleware):
                 else:
                     response.headers["Cache-Control"] = "public, max-age=3600"
         return response
+
+
+_INLINE_BOOTSTRAP_MARKER = b"<!--__BILI_INLINE_BOOTSTRAP__-->"
+
+
+def _escape_script_json_bytes(raw_json: bytes) -> bytes:
+    """Escape sequences that could prematurely terminate an inline JSON <script> tag."""
+    return (
+        raw_json.replace(b"<", b"\\u003c")
+        .replace(b"\xe2\x80\xa8", b"\\u2028")
+        .replace(b"\xe2\x80\xa9", b"\\u2029")
+    )
+
+
+def _etag_matches_header(request: Request, etag: str) -> bool:
+    inm = request.headers.get("if-none-match", "").strip()
+    if not inm:
+        return False
+    if inm == "*":
+        return True
+    norm_etag = etag[2:] if etag.startswith("W/") else etag
+    for part in inm.split(","):
+        cand = part.strip()
+        norm_cand = cand[2:] if cand.startswith("W/") else cand
+        if cand == etag or norm_cand == norm_etag:
+            return True
+    return False
 
 
 class _MemoryFileCache:
@@ -159,7 +196,93 @@ def create_app(
 
         @application.get("/", include_in_schema=False)
         async def serve_index(request: Request) -> Response:
-            return index_cache.build_response(request)
+            # Fast-path If-None-Match: *
+            if request.headers.get("if-none-match", "").strip() == "*":
+                _, html_etag = index_cache.load()
+                return Response(
+                    status_code=304,
+                    headers={
+                        "ETag": html_etag,
+                        "Cache-Control": "no-cache, private",
+                        "Vary": "Accept-Encoding, Cookie",
+                    },
+                )
+
+            html_bytes, html_etag = index_cache.load()
+            if _INLINE_BOOTSTRAP_MARKER not in html_bytes:
+                return index_cache.build_response(request)
+
+            raw_cookie_uid = str(request.cookies.get("bilipulse_uid") or "").strip()
+            cookie_uid = (
+                raw_cookie_uid
+                if raw_cookie_uid.isascii() and raw_cookie_uid.isdigit() and int(raw_cookie_uid) > 0
+                else None
+            )
+            rev_before = event_bus.revision
+
+            def _build_bootstrap():
+                return assemble_bootstrap_dashboard_sync(
+                    request,
+                    target_uid=cookie_uid,
+                    hours=24,
+                    max_points=480,
+                    video_limit=50,
+                )
+
+            resolved_uid, dash_bytes, dash_etag, admin_auth = await asyncio.to_thread(
+                _build_bootstrap
+            )
+            combined_etag = (
+                f'W/"{hashlib.blake2b(f"{html_etag}|{dash_etag}|{rev_before}".encode(), digest_size=10).hexdigest()}"'
+            )
+            headers = {
+                "ETag": combined_etag,
+                "Cache-Control": "no-cache, private",
+                "Vary": "Accept-Encoding, Cookie",
+                "X-Data-Revision": str(rev_before),
+            }
+            if _etag_matches_header(request, combined_etag):
+                resp = Response(status_code=304, headers=headers)
+                if admin_auth.enabled and admin_auth.authenticated:
+                    await asyncio.to_thread(
+                        refresh_admin_session_cookie_if_needed, request, resp, active_db
+                    )
+                return resp
+
+            envelope_prefix = json.dumps(
+                {
+                    "uid": resolved_uid,
+                    "requested_uid": cookie_uid or "",
+                    "hours": 24,
+                    "rev": rev_before,
+                    "etag": dash_etag,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            # Splice pre-serialized dashboard JSON directly into the envelope without re-parsing
+            inline_json = _escape_script_json_bytes(
+                envelope_prefix[:-1] + b',"data":' + dash_bytes + b"}"
+            )
+            inline_tag = (
+                b'<script id="bili-inline-bootstrap" type="application/json">'
+                + inline_json
+                + b"</script>"
+            )
+            full_html = html_bytes.replace(_INLINE_BOOTSTRAP_MARKER, inline_tag, 1)
+
+            if "gzip" in request.headers.get("accept-encoding", "").lower():
+                headers["Content-Encoding"] = "gzip"
+                body = gzip.compress(full_html, compresslevel=5)
+            else:
+                body = full_html
+
+            resp = Response(content=body, media_type="text/html; charset=utf-8", headers=headers)
+            if admin_auth.enabled and admin_auth.authenticated:
+                await asyncio.to_thread(
+                    refresh_admin_session_cookie_if_needed, request, resp, active_db
+                )
+            return resp
 
         @application.get("/sw.js", include_in_schema=False)
         async def serve_service_worker(request: Request) -> Response:

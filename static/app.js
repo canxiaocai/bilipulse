@@ -9,18 +9,20 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261209a";
+} from "./charts.js?v=20261211a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261209a";
+} from "./motion.js?v=20261211a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
   clearBootSnapshot,
+  writeBootEtag,
+  clearBootEtag,
   idbPut,
   idbPutMany,
   idbGetAllRecent,
@@ -30,7 +32,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261209a";
+} from "./cache-store.js?v=20261211a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -38,7 +40,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261209a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261211a").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -468,6 +470,9 @@ async function apiFetch(url, options = {}) {
     const respEtag = resp.headers?.get("ETag");
     if (respEtag) {
       setCachedEtagEntry(url, respEtag, data);
+      if (String(url).startsWith("/api/dashboard?hours=24&max_points=480&include_accounts=true")) {
+        writeBootEtag(url, respEtag);
+      }
     }
   }
   return data;
@@ -555,8 +560,10 @@ function setStoredActiveUid(uid) {
   try {
     if (/^\d+$/.test(clean)) {
       localStorage.setItem(ACTIVE_UID_STORAGE_KEY, clean);
+      document.cookie = `bilipulse_uid=${clean}; Path=/; Max-Age=31536000; SameSite=Lax`;
     } else {
       localStorage.removeItem(ACTIVE_UID_STORAGE_KEY);
+      document.cookie = "bilipulse_uid=; Path=/; Max-Age=0; SameSite=Lax";
     }
   } catch {
     // Ignore storage access errors
@@ -7496,8 +7503,8 @@ function connectLiveEventStream() {
       return;
     }
 
-    // Another account finished a crawl: update sidebar & compare board via lightweight /api/accounts
-    // instead of reloading the currently viewed account's entire dashboard.
+    // Another account finished a crawl: apply inline SSE metrics directly to sidebar & compare board
+    // with zero extra HTTP round-trips whenever the account is already known.
     if (
       (payload.kind === "snapshot" || payload.kind === "account_profile") &&
       eventUid &&
@@ -7506,8 +7513,52 @@ function connectLiveEventStream() {
     ) {
       if (state.dashboard?.scheduler && state.dashboard.scheduler.crawling_uid === eventUid) {
         state.dashboard.scheduler.crawling_uid = null;
-        renderAccountSidebar();
       }
+      if (
+        payload.kind === "snapshot" &&
+        state.accountReorderInFlight <= 0 &&
+        ("follower_count" in payload || "online_viewers_total" in payload)
+      ) {
+        const patchList = (list) => {
+          if (!Array.isArray(list)) return false;
+          const idx = list.findIndex((a) => String(a?.uid || "").trim() === eventUid);
+          if (idx < 0) return false;
+          const prevAcc = list[idx];
+          list[idx] = {
+            ...prevAcc,
+            latest_follower_count:
+              payload.follower_count !== undefined
+                ? payload.follower_count
+                : prevAcc.latest_follower_count,
+            latest_online_viewers_total:
+              payload.online_viewers_total !== undefined
+                ? payload.online_viewers_total
+                : prevAcc.latest_online_viewers_total,
+            follower_delta:
+              payload.follower_delta !== undefined
+                ? payload.follower_delta
+                : prevAcc.follower_delta,
+            online_delta:
+              payload.online_delta !== undefined ? payload.online_delta : prevAcc.online_delta,
+            video_count:
+              typeof payload.video_count === "number" && payload.video_count > 0
+                ? payload.video_count
+                : prevAcc.video_count,
+            last_crawl_at: payload.collected_at || prevAcc.last_crawl_at,
+            last_crawl_status: payload.status || prevAcc.last_crawl_status,
+            is_crawling: false,
+          };
+          return true;
+        };
+        const patched = patchList(state.accounts);
+        patchList(state.lastConfirmedAccounts);
+        if (patched) {
+          renderAccountSidebar();
+          renderCompareBoard();
+          return;
+        }
+      }
+      renderAccountSidebar();
       scheduleAccountsSummaryRefresh(ACCOUNTS_REFRESH_DEBOUNCE_MS);
       return;
     }
@@ -8630,8 +8681,9 @@ function scheduleIdlePrewarm(activeUid) {
 
     if (state.demoMode || document.hidden) return;
 
-    // 2) Prewarm all other monitored accounts in polite chunks of 8 via /api/dashboard/batch
+    // 2) Gently prewarm up to 6 neighboring accounts in a single small batch (hover handles the rest)
     const targetHours = Math.max(0, Math.round(Number(state.hours) || 24));
+    const PREWARM_MAX_OTHER_ACCOUNTS = 6;
     const otherUids = (state.accounts || [])
       .map((a) => String(a.uid || "").trim())
       .filter((u) => {
@@ -8639,9 +8691,10 @@ function scheduleIdlePrewarm(activeUid) {
         const cached = getCachedDashboardEntry(u);
         const cachedSnaps = getCachedOverviewSnapshots(u, targetHours);
         return !(cached?.isFresh && cachedSnaps !== null);
-      });
+      })
+      .slice(0, PREWARM_MAX_OTHER_ACCOUNTS);
 
-    const CHUNK_SIZE = 8;
+    const CHUNK_SIZE = 6;
     for (let i = 0; i < otherUids.length; i += CHUNK_SIZE) {
       if (state.demoMode || document.hidden) break;
       const chunk = otherUids.slice(i, i + CHUNK_SIZE);
@@ -8698,11 +8751,11 @@ function scheduleIdlePrewarm(activeUid) {
     if (typeof window.requestIdleCallback === "function") {
       window.requestIdleCallback(() => {
         runWarm().catch(() => {});
-      }, { timeout: 1500 });
+      }, { timeout: 2500 });
     } else {
       runWarm().catch(() => {});
     }
-  }, 260);
+  }, 1200);
 }
 
 /* ---------- Application Boot ---------- */
@@ -8767,6 +8820,7 @@ async function init() {
 
   // 3) Consume early <head> parallel fetch (already in flight while CSS/JS loaded!) or fetch fresh
   let initialData = null;
+  let initialNotModified = false;
   const bootSeq = state.dashboardReqSeq;
   const bootUid = state.activeUid;
   const reqGlobalEpoch = state.globalCacheEpoch;
@@ -8775,13 +8829,38 @@ async function init() {
   try {
     if (early && early.hours === initHours && early.uid === storedUid && early.promise) {
       const earlyRes = await early.promise;
-      if (earlyRes?.data) {
+      if (earlyRes?.notModified) {
+        if (earlyRes.rev > state.liveEventRev) {
+          state.liveEventRev = earlyRes.rev;
+        }
+        if (hydratedFromBoot && bootSnap?.dashboard) {
+          initialData = bootSnap.dashboard;
+          initialNotModified = true;
+          if (earlyRes.etag && earlyRes.url && !state.demoMode) {
+            setCachedEtagEntry(earlyRes.url, earlyRes.etag, initialData);
+            writeBootEtag(earlyRes.url, earlyRes.etag);
+          }
+          const resolvedEarlyUid = String(initialData?.settings?.uid || storedUid || "").trim();
+          if (resolvedEarlyUid && !state.demoMode && state.globalCacheEpoch === reqGlobalEpoch) {
+            cacheDashboardData(resolvedEarlyUid, initialData, { persist: false });
+            cacheOverviewSnapshots(
+              resolvedEarlyUid,
+              initHours,
+              Array.isArray(initialData.snapshots) ? initialData.snapshots : [],
+              { downsampled: Boolean(initialData.snapshots_downsampled), persist: false }
+            );
+          }
+        } else {
+          clearBootEtag();
+        }
+      } else if (earlyRes?.data) {
         initialData = earlyRes.data;
         if (earlyRes.rev > state.liveEventRev) {
           state.liveEventRev = earlyRes.rev;
         }
         if (earlyRes.etag && earlyRes.url && !state.demoMode) {
           setCachedEtagEntry(earlyRes.url, earlyRes.etag, initialData);
+          writeBootEtag(earlyRes.url, earlyRes.etag);
         }
         const resolvedEarlyUid = String(initialData?.settings?.uid || storedUid || "").trim();
         if (resolvedEarlyUid && !state.demoMode && state.globalCacheEpoch === reqGlobalEpoch) {
@@ -8832,11 +8911,13 @@ async function init() {
     if (!state.backendUid) {
       await activateDemoMode({ showNotification: false });
     } else if (initialData) {
-      renderDashboard(initialData, {
-        animateCharts: !hydratedFromBoot,
-        animateDuration: 220,
-        isLiveTick: false,
-      });
+      if (!initialNotModified) {
+        renderDashboard(initialData, {
+          animateCharts: !hydratedFromBoot,
+          animateDuration: 220,
+          isLiveTick: false,
+        });
+      }
       if (Number(state.hours) !== initHours) {
         loadOverviewSnapshots(state.hours, { animateCharts: false, uid: state.backendUid });
       }

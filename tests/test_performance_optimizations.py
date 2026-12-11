@@ -255,3 +255,148 @@ def test_frontend_es_modules_parse_cleanly_and_versions_match():
             check=False,
         )
         assert sw_res.returncode == 0, f"sw.js syntax check failed:\n{sw_res.stderr}"
+
+
+def test_in_memory_hot_cache_incremental_append_and_invalidation(tmp_path: Path):
+    from datetime import datetime, timezone
+
+    db = Database(db_path=tmp_path / "hot_cache.db")
+    now_ts = int(time.time())
+    uid_a, uid_b = _seed_multi_account_db(db, now_ts)
+
+    warmed = db.warm_hot_caches()
+    assert warmed == 2
+    assert db.count_snapshots(uid_a) == 4
+    latest_before, prev_before = db.get_latest_two_snapshots(uid_a)
+    assert latest_before is not None and latest_before["follower_count"] == 11200
+    assert prev_before is not None and prev_before["follower_count"] == 11000
+
+    # Incremental append on insert_snapshot keeps cache hot and updates all views
+    snap_ver_before = db.get_uid_snap_version(uid_a)
+    db.insert_snapshot(
+        uid=uid_a,
+        follower_count=11350,
+        following_count=10,
+        online_viewers_total=64,
+        video_count=2,
+        videos_succeeded=2,
+        extra_metrics={},
+        status="success",
+        error_message=None,
+        duration_ms=120,
+        video_online_items=[
+            {"bvid": "BV1perfA1", "online_count": 64, "online_raw": "65", "play_count": 12500}
+        ],
+        collected_at=datetime.fromtimestamp(now_ts + 60, tz=timezone.utc),
+    )
+    assert db.get_uid_snap_version(uid_a) != snap_ver_before
+    assert db.count_snapshots(uid_a) == 5
+    latest_after, prev_after = db.get_latest_two_snapshots(uid_a)
+    assert latest_after is not None and latest_after["follower_count"] == 11350
+    assert prev_after is not None and prev_after["follower_count"] == 11200
+
+    # Fast pulse updates videos WITHOUT invalidating account snapshot series version
+    snap_ver_mid = db.get_uid_snap_version(uid_a)
+    vid_ver_mid = db.get_uid_videos_version(uid_a)
+    db.insert_video_pulse(
+        uid_a,
+        [{"bvid": "BV1perfA1", "online_count": 77, "online_raw": "78", "play_count": 12600}],
+        collected_at=datetime.fromtimestamp(now_ts + 120, tz=timezone.utc),
+    )
+    assert db.get_uid_snap_version(uid_a) == snap_ver_mid
+    assert db.get_uid_videos_version(uid_a) != vid_ver_mid
+    vids, total_v = db.get_dashboard_videos(uid_a, top_limit=50)
+    assert total_v == 2
+    assert any(v["bvid"] == "BV1perfA1" and v["last_online_count"] == 77 for v in vids)
+
+    # Raw SQL write via db.connection() invalidates hot caches via _mark_global_dirty()
+    with db.connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO account_snapshots (
+                uid, collected_at, collected_at_ts, follower_count, online_viewers_total,
+                video_count, videos_succeeded, status
+            ) VALUES (?, '2026-12-11T00:00:00+08:00', ?, 12000, 99, 2, 2, 'success')
+            """,
+            (uid_a, now_ts + 180),
+        )
+    assert db.count_snapshots(uid_a) == 6
+    assert db.get_latest_two_snapshots(uid_a)[0]["follower_count"] == 12000
+    assert db.get_accounts_summary()[0]["latest_follower_count"] == 12000
+    db.close()
+
+
+def test_inline_html_bootstrap_and_pregzip_batch_caching(tmp_path: Path):
+    import json as _json
+
+    db = Database(db_path=tmp_path / "inline_boot.db")
+    now_ts = int(time.time())
+    uid_a, uid_b = _seed_multi_account_db(db, now_ts)
+    # Include script-breaking tag in video title to verify safe inline JSON escaping
+    db.upsert_videos(
+        uid_a,
+        [
+            {
+                "bvid": "BV1xssSafe1",
+                "aid": 999,
+                "title": "测试 </script><!-- 注入防护",
+                "pic": "",
+                "pubdate": now_ts - 600,
+                "duration": 60,
+                "play_count": 500,
+            }
+        ],
+    )
+    app = create_app(database=db, enable_scheduler=False)
+
+    with TestClient(app) as client:
+        # 1. Default GET / inlines active account bootstrap JSON safely
+        r1 = client.get("/")
+        assert r1.status_code == 200
+        assert '<script id="bili-inline-bootstrap" type="application/json">' in r1.text
+        m = re.search(
+            r'<script id="bili-inline-bootstrap" type="application/json">(.*?)</script>',
+            r1.text,
+            flags=re.S,
+        )
+        assert m is not None
+        raw_inline = m.group(1)
+        assert "</script>" not in raw_inline
+        envelope = _json.loads(raw_inline)
+        assert envelope["uid"] == uid_a
+        assert envelope["hours"] == 24
+        assert envelope["data"]["settings"]["uid"] == uid_a
+        assert any(v["bvid"] == "BV1xssSafe1" for v in envelope["data"]["top_videos"])
+
+        # ETag 304 on / works with inline bootstrap
+        r_304 = client.get("/", headers={"If-None-Match": r1.headers["etag"]})
+        assert r_304.status_code == 304
+
+        # 2. bilipulse_uid cookie selects uid_b for inline bootstrap
+        r_b = client.get("/", cookies={"bilipulse_uid": uid_b})
+        assert r_b.status_code == 200
+        mb = re.search(
+            r'<script id="bili-inline-bootstrap" type="application/json">(.*?)</script>',
+            r_b.text,
+            flags=re.S,
+        )
+        assert mb is not None
+        env_b = _json.loads(mb.group(1))
+        assert env_b["uid"] == uid_b
+        assert env_b["data"]["settings"]["uid"] == uid_b
+
+        # 3. /api/dashboard/batch pre-gzips and supports 304 ETag
+        rb1 = client.get(
+            f"/api/dashboard/batch?uids={uid_a},{uid_b}&hours=24&max_points=320&video_limit=50",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        assert rb1.status_code == 200
+        assert rb1.headers.get("content-encoding") == "gzip"
+        bdata = rb1.json()
+        assert set(bdata["dashboards"].keys()) == {uid_a, uid_b}
+        rb2 = client.get(
+            f"/api/dashboard/batch?uids={uid_a},{uid_b}&hours=24&max_points=320&video_limit=50",
+            headers={"If-None-Match": rb1.headers["etag"]},
+        )
+        assert rb2.status_code == 304
+    db.close()
