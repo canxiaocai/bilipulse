@@ -74,18 +74,11 @@ class SchedulerManager:
                 name="startup_launch_profile_warm",
             )
 
-        # Run initial background crawl on startup for enabled accounts lacking any snapshot
-        enabled_accounts = self.db.get_enabled_accounts()
-        missing_uids = [
-            acc["uid"]
-            for acc in enabled_accounts
-            if self.db.get_latest_two_snapshots(acc["uid"])[0] is None
-        ]
-        if missing_uids:
-            self.spawn_background_task(
-                self._safe_crawl_missing(missing_uids),
-                name="startup_missing_crawl",
-            )
+        # Check & crawl accounts lacking snapshots asynchronously so port binding never blocks
+        self.spawn_background_task(
+            self._safe_detect_and_crawl_missing(),
+            name="startup_missing_crawl",
+        )
 
     def shutdown(self) -> None:
         for task in list(self._bg_tasks):
@@ -115,6 +108,32 @@ class SchedulerManager:
             await self.crawl_service.run_fast_pulse()
         except Exception:
             logger.exception("Scheduled fast pulse task failed")
+
+    async def _safe_detect_and_crawl_missing(self) -> None:
+        try:
+            def _find_missing() -> list[str]:
+                with self.db.read_session() as conn:
+                    enabled_accounts = self.db.get_enabled_accounts()
+                    missing: list[str] = []
+                    for acc in enabled_accounts:
+                        uid = str(acc["uid"]).strip()
+                        if not uid:
+                            continue
+                        row = conn.execute(
+                            "SELECT 1 FROM account_snapshots WHERE uid = ? LIMIT 1",
+                            (uid,),
+                        ).fetchone()
+                        if row is None:
+                            missing.append(uid)
+                    return missing
+
+            missing_uids = await asyncio.to_thread(_find_missing)
+            if missing_uids:
+                await self._safe_crawl_missing(missing_uids)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Startup missing-account detection failed")
 
     async def _safe_crawl_missing(self, uids: list[str]) -> None:
         for uid in uids:
