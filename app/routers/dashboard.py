@@ -334,12 +334,13 @@ def _load_dashboard_core_cached_sync(
     max_points: Optional[int],
     video_limit: Optional[int],
     bjt_day: int,
+    include_snapshot_total: bool,
 ) -> dict[str, Any]:
     """Cache the heavy per-account telemetry payload independently of global crawl churn."""
     db = request.app.state.db
     core_cache, core_lock = _get_dashboard_core_cache(request)
     uid_ver = _db_uid_version(db, active_uid)
-    core_key = (active_uid, hours, max_points, video_limit, bjt_day)
+    core_key = (active_uid, hours, max_points, video_limit, bjt_day, include_snapshot_total)
     now_mono = time.monotonic()
 
     with core_lock:
@@ -367,7 +368,9 @@ def _load_dashboard_core_cached_sync(
             "top_videos": [],
         }
     else:
-        # Daily deltas load the compact series, including its latest two rows.
+        # The browser's 24h view doesn't display a lifetime count. Only load
+        # the full series up front for clients that actually request it.
+        total_snapshots = db.count_snapshots(active_uid) if include_snapshot_total else None
         follower_daily = db.get_follower_daily_changes(active_uid)
         latest, prev = db.get_latest_two_snapshots(active_uid)
         follower_delta: Optional[int] = None
@@ -398,7 +401,6 @@ def _load_dashboard_core_cached_sync(
             snapshots = raw_snapshots[-2000:] if snapshots_downsampled else raw_snapshots
 
         videos, total_videos = db.get_dashboard_videos(active_uid, top_limit=video_limit)
-        total_snapshots = db.count_snapshots(active_uid)
         core_data = {
             "pub_settings": pub_settings,
             "latest": latest,
@@ -444,6 +446,7 @@ def _assemble_single_dashboard_sync(
     video_limit: Optional[int],
     include_accounts: bool,
     admin_auth: AdminAuthStatus,
+    include_snapshot_total: bool = True,
 ) -> tuple[str, bytes, Optional[bytes], str]:
     """Assemble (or return cached) single-account dashboard payload with pre-serialized & pre-gzipped bytes."""
     db = request.app.state.db
@@ -457,6 +460,7 @@ def _assemble_single_dashboard_sync(
         max_points,
         video_limit,
         include_accounts,
+        include_snapshot_total,
         admin_auth.enabled,
         admin_auth.authenticated,
         admin_auth.source,
@@ -495,6 +499,7 @@ def _assemble_single_dashboard_sync(
         max_points=max_points,
         video_limit=video_limit,
         bjt_day=bjt_day,
+        include_snapshot_total=include_snapshot_total,
     )
     admin_auth_dict = {
         "enabled": admin_auth.enabled,
@@ -531,6 +536,8 @@ def _assemble_single_dashboard_sync(
         "top_videos": core["top_videos"],
         "accounts": accounts,
     }
+    if not include_snapshot_total:
+        del payload_dict["total_snapshots"]
 
     json_bytes, gzip_bytes, etag = _serialize_json_with_gzip(payload_dict)
     end_stamp = _dashboard_cache_stamp(
@@ -644,6 +651,7 @@ def assemble_bootstrap_dashboard_sync(
             max_points=max_points,
             video_limit=video_limit,
             include_accounts=True,
+            include_snapshot_total=hours != 24,
             admin_auth=admin_auth,
         )
         return resolved_uid, json_bytes, etag, admin_auth
@@ -670,6 +678,10 @@ async def get_dashboard(
         default=True,
         description="Whether to include the full accounts summary list in the response",
     ),
+    include_snapshot_total: bool = Query(
+        default=True,
+        description="Set false to omit the all-time total_snapshots field on windowed dashboards",
+    ),
 ) -> Response:
     db = request.app.state.db
     rev_before = _current_revision(request)
@@ -685,6 +697,7 @@ async def get_dashboard(
                 max_points=max_points,
                 video_limit=video_limit,
                 include_accounts=include_accounts,
+                include_snapshot_total=include_snapshot_total,
                 admin_auth=admin_auth,
             )
             return admin_auth, json_bytes, gzip_bytes, etag

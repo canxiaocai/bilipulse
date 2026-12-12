@@ -25,7 +25,7 @@ async function loadApp(context) {
   function link(specifier) {
     const file = specifier.split("?")[0];
     if (!modules.has(file)) {
-      const js = source(file).replace(/\binit\(\);\s*$/, "export {state, LEADERBOARD_SPECS, expandLeaderboard, loadDashboard, scheduleVideoHistoryPrefetch};");
+      const js = source(file).replace(/\binit\(\);\s*$/, "export {state, LEADERBOARD_SPECS, expandLeaderboard, loadDashboard, scheduleVideoHistoryPrefetch, fetchDashboardPayload};");
       modules.set(file, new vm.SourceTextModule(js, {context, identifier: file}));
     }
     return modules.get(file);
@@ -156,7 +156,23 @@ const store = new vm.SourceTextModule(source("cache-store.js"), {context});
 await store.link(() => {});
 await store.evaluate();
 const {writeBootSnapshot, readBootSnapshot, setCachedEtagEntry} = store.namespace;
-const url = "/api/dashboard?hours=24&max_points=480&include_accounts=true&uid=42&video_limit=50";
+const url = "/api/dashboard?hours=24&max_points=480&include_accounts=true&uid=42&video_limit=50&include_snapshot_total=false";
+const paths = [];
+const {fetchDashboardPayload} = (await loadApp(vm.createContext({
+  URLSearchParams,
+  async fetch(path) {
+    paths.push(path);
+    return {ok: true, headers: new Map(), text: async () => "{}"};
+  },
+}))).namespace;
+await fetchDashboardPayload({uid: "42", hours: 24});
+assert.equal(paths.at(-1), url);
+await fetchDashboardPayload({uid: "42", hours: 24, includeAccounts: false});
+assert.equal(paths.at(-1), url.replace("include_accounts=true", "include_accounts=false"));
+for (const hours of [0, 168, 720]) {
+  await fetchDashboardPayload({uid: "42", hours});
+  assert.equal(paths.at(-1), url.replace("hours=24", "hours=" + hours).replace("&include_snapshot_total=false", ""));
+}
 const data = {
   settings: {uid: "42"}, accounts: [{uid: "42"}],
   top_videos: Array.from({length: 100}, (_, i) => ({bvid: "BV" + i})),
@@ -171,11 +187,16 @@ values.set("bilipulse_active_uid", "42");
 values.set("bilipulse_boot_etag_v1", JSON.stringify({url, etag: "unpaired"}));
 const head = source("index.html").match(/<script>([\s\S]*?)<\/script>/)[1];
 function requestHeaders() {
-  let headers;
+  let headers, requestUrl;
   vm.runInNewContext(head, {
     localStorage, URLSearchParams, document: {getElementById: () => null}, window: {}, navigator: {},
-    fetch: async (path, init) => { headers = init.headers; return {status: 304, headers: new Map()}; },
+    fetch: async (path, init) => {
+      requestUrl = path;
+      headers = init.headers;
+      return {status: 304, headers: new Map()};
+    },
   });
+  assert.equal(requestUrl, url, "the early bootstrap and app must use the same ETag cache key");
   return headers;
 }
 assert.equal(requestHeaders()["If-None-Match"], "original");

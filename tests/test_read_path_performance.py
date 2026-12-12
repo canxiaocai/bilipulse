@@ -3,6 +3,7 @@ import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import AsyncMock, patch
@@ -124,6 +125,64 @@ def test_startup_prunes_before_warming_only_the_default_chart(tmp_path: Path):
         asyncio.run(mgr._startup_maintenance())
     profiles.assert_awaited_once()
     assert list(db._uid_snap_series_cache) == [db.resolve_dashboard_uid()]
+    assert db._uid_snap_series_cache[db.resolve_dashboard_uid()].since_ts is not None
+    db.close()
+
+
+def test_recent_dashboard_promotes_to_complete_history_without_losing_totals(tmp_path: Path):
+    db = Database(tmp_path / "recent.db")
+    db.create_account("1")
+    now = int(time.time())
+    with db.connection() as conn:
+        conn.executemany(
+            """INSERT INTO account_snapshots(uid, collected_at, collected_at_ts, follower_count)
+               VALUES ('1', '', ?, ?)""",
+            [(now - 12 * 86400, 1), (now - 86400 * 5, 2), (now - 60, 3)],
+        )
+    app = main.create_app(database=db, enable_scheduler=False)
+    url = "/api/dashboard?hours=24&max_points=480&video_limit=50"
+    with TestClient(app) as client:
+        with patch.object(db, "count_snapshots", side_effect=AssertionError):
+            light = client.get(url + "&include_snapshot_total=false")
+            payload = light.json()
+            assert "total_snapshots" not in payload
+            assert payload["previous"]["follower_count"] == 2
+            assert len(payload["snapshots"]) == 1
+            assert len(db._uid_snap_series_cache["1"].ts_arr) == 1
+            page = client.get("/")
+            inline = re.search(r'id="bili-inline-bootstrap" type="application/json">(.*?)</script>', page.text)
+            assert json.loads(inline.group(1))["etag"] == light.headers["etag"]
+
+        wider = client.get("/api/snapshots?hours=168").json()
+        assert wider["total_in_window"] == 2
+        full = client.get(url, headers={"If-None-Match": light.headers["etag"]})
+        assert full.status_code == 200
+        assert full.json() == {**payload, "total_snapshots": 3}
+        assert db._uid_snap_series_cache["1"].since_ts is None
+        assert len(db.get_chart_snapshots("1", since_hours=None)[0]) == 3
+        assert "total_snapshots" not in client.get(url + "&include_snapshot_total=false").json()
+
+
+def test_empty_recent_window_preserves_latest_pair_on_backfills(tmp_path: Path):
+    db = Database(tmp_path / "inactive.db")
+    now = int(time.time())
+
+    def insert(days):
+        db.insert_snapshot(
+            uid="1", follower_count=days, following_count=0, online_viewers_total=0,
+            video_count=0, videos_succeeded=0, extra_metrics={}, status="success",
+            error_message=None, duration_ms=1, video_online_items=[],
+            collected_at=datetime.fromtimestamp(now - days * 86400, tz=timezone.utc),
+        )
+
+    insert(8)
+    assert db.get_chart_snapshots("1", since_hours=24)[0] == []
+    insert(10)
+    assert [r["follower_count"] for r in db.get_latest_two_snapshots("1")] == [8, 10]
+    assert db.get_chart_snapshots("1", since_hours=24)[0] == []
+    insert(0)
+    assert [r["follower_count"] for r in db.get_latest_two_snapshots("1")] == [0, 8]
+    assert db.count_snapshots("1") == 3
     db.close()
 
 

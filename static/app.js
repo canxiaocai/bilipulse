@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261213a";
+} from "./charts.js?v=20261213b";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261213a";
+} from "./motion.js?v=20261213b";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -29,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261213a";
+} from "./cache-store.js?v=20261213b";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -37,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261213a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261213b").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -6814,6 +6814,7 @@ async function fetchDashboardPayload({
   if (Number.isFinite(videoLimit) && videoLimit > 0) {
     params.set("video_limit", String(Math.round(videoLimit)));
   }
+  if (normHours === 24) params.set("include_snapshot_total", "false");
 
   const data = await apiFetch(`/api/dashboard?${params.toString()}`, {
     timeoutMs: 25000,

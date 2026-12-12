@@ -406,7 +406,7 @@ class _ProfilePlays:
 class _UidSnapSeries:
     """Compact in-memory account snapshot series for sub-millisecond chart & daily-delta queries."""
 
-    __slots__ = ("ver", "ts_arr", "id_arr", "fc_arr", "ov_arr", "iso_list", "latest_two")
+    __slots__ = ("ver", "ts_arr", "id_arr", "fc_arr", "ov_arr", "iso_list", "latest_two", "since_ts")
 
     def __init__(
         self,
@@ -417,6 +417,7 @@ class _UidSnapSeries:
         ov_arr: array,
         iso_list: list[str],
         latest_two: tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]],
+        since_ts: Optional[int] = None,
     ) -> None:
         self.ver = ver
         self.ts_arr = ts_arr
@@ -425,6 +426,10 @@ class _UidSnapSeries:
         self.ov_arr = ov_arr
         self.iso_list = iso_list
         self.latest_two = latest_two
+        self.since_ts = since_ts
+
+    def covers(self, since_ts: Optional[int]) -> bool:
+        return self.since_ts is None or (since_ts is not None and self.since_ts <= since_ts)
 
 
 class Database:
@@ -724,21 +729,26 @@ class Database:
                 return cached
         return None
 
-    def _get_uid_snap_series(self, uid: str) -> _UidSnapSeries:
+    def _get_uid_snap_series(self, uid: str, *, since_ts: Optional[int] = None) -> _UidSnapSeries:
         clean_uid = str(uid or "").strip()
         if not clean_uid:
             return _UidSnapSeries(
                 (0, 0), array("q"), array("q"), array("q"), array("q"), [], (None, None)
             )
         cached = self._cached_snap_series(clean_uid, self.get_uid_snap_version(clean_uid))
-        if cached is not None:
+        if cached is not None and cached.covers(since_ts):
             return cached
         lock = self._series_load_locks[hash(clean_uid) % len(self._series_load_locks)]
         with lock:
             ver = self.get_uid_snap_version(clean_uid)
-            return self._cached_snap_series(clean_uid, ver) or self._load_uid_snap_series(clean_uid, ver)
+            cached = self._cached_snap_series(clean_uid, ver)
+            if cached is not None and cached.covers(since_ts):
+                return cached
+            return self._load_uid_snap_series(clean_uid, ver, since_ts=since_ts)
 
-    def _load_uid_snap_series(self, clean_uid: str, ver: tuple[int, int]) -> _UidSnapSeries:
+    def _load_uid_snap_series(
+        self, clean_uid: str, ver: tuple[int, int], *, since_ts: Optional[int] = None
+    ) -> _UidSnapSeries:
         ts_arr = array("q")
         id_arr = array("q")
         fc_arr = array("q")
@@ -750,14 +760,16 @@ class Database:
             cur.row_factory = None
             # Walk the covering index backwards into the final arrays. Avoid holding
             # a second copy of the account's entire history as Python tuples.
+            bound = "" if since_ts is None else " AND collected_at_ts >= ?"
+            params = (clean_uid,) if since_ts is None else (clean_uid, since_ts)
             for ts, row_id, followers, viewers, iso in cur.execute(
-                """
+                f"""
                 SELECT collected_at_ts, id, follower_count, online_viewers_total, collected_at
                 FROM account_snapshots
-                WHERE uid = ?
+                WHERE uid = ?{bound}
                 ORDER BY collected_at_ts ASC, id ASC
                 """,
-                (clean_uid,),
+                params,
             ):
                 ts_arr.append(int(ts or 0))
                 id_arr.append(row_id)
@@ -780,7 +792,7 @@ class Database:
             latest_items[1] if len(latest_items) >= 2 else None,
         )
 
-        series = _UidSnapSeries(ver, ts_arr, id_arr, fc_arr, ov_arr, iso_list, latest_two)
+        series = _UidSnapSeries(ver, ts_arr, id_arr, fc_arr, ov_arr, iso_list, latest_two, since_ts)
         end_ver = self.get_uid_snap_version(clean_uid)
         if end_ver == ver:
             with self._hot_cache_lock:
@@ -897,7 +909,9 @@ class Database:
         with self.read_session():
             self._get_uid_videos_cached(clean_uid)
 
-    def warm_hot_caches(self, uids: Optional[list[str]] = None) -> int:
+    def warm_hot_caches(
+        self, uids: Optional[list[str]] = None, *, recent_only: bool = False
+    ) -> int:
         """Warm settings, accounts, snapshot series, and video caches for instant read latency."""
         warmed = 0
         with self.read_session():
@@ -908,8 +922,9 @@ class Database:
                 if uids is not None
                 else [str(a["uid"]).strip() for a in accounts if str(a.get("uid") or "").strip()]
             )
+            since_ts = int(time.time()) - 72 * 3600 if recent_only else None
             for u in target_uids[:HOT_SNAP_SERIES_MAX_UIDS]:
-                self._get_uid_snap_series(u)
+                self._get_uid_snap_series(u, since_ts=since_ts)
                 self._get_uid_videos_cached(u)
                 warmed += 1
         return warmed
@@ -3862,7 +3877,11 @@ class Database:
             with self._hot_cache_lock:
                 series = self._uid_snap_series_cache.get(clean_uid)
                 if series is not None and series.ver == pre_snap_ver:
-                    if not series.ts_arr or (
+                    if series.since_ts is not None and collected_ts < series.since_ts:
+                        # An older backfill can still change the latest pair of
+                        # an inactive account with no samples in this window.
+                        self._uid_snap_series_cache.pop(clean_uid, None)
+                    elif not series.ts_arr or (
                         collected_ts > series.ts_arr[-1]
                         or (collected_ts == series.ts_arr[-1] and snapshot_id > series.id_arr[-1])
                     ):
@@ -4233,16 +4252,16 @@ class Database:
         max_points: Optional[int] = 480,
     ) -> tuple[list[dict[str, Any]], bool, int]:
         """Fetch lightweight chart-only snapshot points from in-memory series with downsampling."""
-        series = self._get_uid_snap_series(uid)
+        cutoff = (
+            int(time.time()) - since_hours * 3600
+            if since_hours is not None and since_hours > 0 else None
+        )
+        series = self._get_uid_snap_series(uid, since_ts=cutoff)
         end_idx = len(series.ts_arr)
         if end_idx == 0:
             return ([], False, 0)
 
-        if since_hours is not None and since_hours > 0:
-            cutoff = int(time.time()) - since_hours * 3600
-            start_idx = bisect.bisect_left(series.ts_arr, cutoff)
-        else:
-            start_idx = 0
+        start_idx = bisect.bisect_left(series.ts_arr, cutoff) if cutoff is not None else 0
 
         if end_idx - start_idx > limit:
             start_idx = end_idx - limit
@@ -4415,7 +4434,7 @@ class Database:
         t_today_end = min(t_tomorrow, now_epoch + 1)
         tolerance_sec = 3600
 
-        series = self._get_uid_snap_series(uid)
+        series = self._get_uid_snap_series(uid, since_ts=t_day_before)
         ts_arr = series.ts_arr
         id_arr = series.id_arr
         fc_arr = series.fc_arr

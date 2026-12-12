@@ -138,7 +138,7 @@ class SchedulerManager:
             # Load the first dashboard right away, not every account's full
             # history. Other charts are loaded once when a user opens them.
             if hasattr(self.db, "resolve_dashboard_uid"):
-                return self.db.warm_hot_caches(uids=[self.db.resolve_dashboard_uid()])
+                return self.db.warm_hot_caches(uids=[self.db.resolve_dashboard_uid()], recent_only=True)
             return self.db.warm_hot_caches()
 
         try:
