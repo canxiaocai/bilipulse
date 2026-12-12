@@ -1,8 +1,9 @@
-import asyncio
 import gzip
 import hashlib
 import json
 import logging
+import threading
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -11,7 +12,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import QueryParams
+from starlette.types import Scope
 
 from app.auth import (
     AdminVerifyRateLimiter,
@@ -51,18 +53,16 @@ _FAVICON_SVG = (
 )
 
 
-class _StaticCacheHeadersMiddleware(BaseHTTPMiddleware):
-    """Attach aggressive immutable caching to versioned /static/*?v=... assets."""
+class _CachedStaticFiles(StaticFiles):
+    """Only wrap static files; API and SSE traffic need no extra middleware."""
 
-    async def dispatch(self, request: Request, call_next):
-        response = await call_next(request)
-        path = request.url.path
-        if path.startswith("/static/") and response.status_code == 200:
-            if "cache-control" not in response.headers:
-                if request.query_params.get("v"):
-                    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-                else:
-                    response.headers["Cache-Control"] = "public, max-age=3600"
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code == 200 and "cache-control" not in response.headers:
+            version = QueryParams(scope.get("query_string", b"")).get("v")
+            response.headers["Cache-Control"] = (
+                "public, max-age=31536000, immutable" if version else "public, max-age=3600"
+            )
         return response
 
 
@@ -97,6 +97,7 @@ class _MemoryFileCache:
     """In-memory mtime-validated static file cache to avoid repeated disk I/O on low-RAM hosts."""
 
     def __init__(self, path: Path, media_type: str) -> None:
+        self._lock = threading.Lock()
         self._path = path
         self._media_type = media_type
         self._mtime_ns: int = -1
@@ -105,6 +106,10 @@ class _MemoryFileCache:
         self._etag: str = ""
 
     def load(self) -> tuple[bytes, str]:
+        with self._lock:
+            return self._load_locked()
+
+    def _load_locked(self) -> tuple[bytes, str]:
         stat = self._path.stat()
         if stat.st_mtime_ns != self._mtime_ns or stat.st_size != self._size:
             data = self._path.read_bytes()
@@ -124,16 +129,8 @@ class _MemoryFileCache:
         }
         if extra_headers:
             headers.update(extra_headers)
-        inm = request.headers.get("if-none-match", "").strip()
-        if inm:
-            if inm == "*":
-                return Response(status_code=304, headers=headers)
-            norm_etag = etag[2:] if etag.startswith("W/") else etag
-            for part in inm.split(","):
-                cand = part.strip()
-                norm_cand = cand[2:] if cand.startswith("W/") else cand
-                if cand == etag or norm_cand == norm_etag:
-                    return Response(status_code=304, headers=headers)
+        if _etag_matches_header(request, etag):
+            return Response(status_code=304, headers=headers)
         return Response(content=content, media_type=self._media_type, headers=headers)
 
 
@@ -164,7 +161,6 @@ def create_app(
         version="1.0.0",
         lifespan=lifespan,
     )
-    application.add_middleware(_StaticCacheHeadersMiddleware)
     application.add_middleware(GZipMiddleware, minimum_size=512, compresslevel=5)
     application.state.db = active_db
     application.state.event_bus = event_bus
@@ -190,66 +186,39 @@ def create_app(
         )
 
     if STATIC_DIR.exists():
-        application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+        application.mount("/static", _CachedStaticFiles(directory=str(STATIC_DIR)), name="static")
         index_cache = _MemoryFileCache(STATIC_DIR / "index.html", "text/html; charset=utf-8")
         sw_cache = _MemoryFileCache(STATIC_DIR / "sw.js", "application/javascript; charset=utf-8")
 
-        @application.get("/", include_in_schema=False)
-        async def serve_index(request: Request) -> Response:
-            # Fast-path If-None-Match: *
-            if request.headers.get("if-none-match", "").strip() == "*":
-                _, html_etag = index_cache.load()
-                return Response(
-                    status_code=304,
-                    headers={
-                        "ETag": html_etag,
-                        "Cache-Control": "no-cache, private",
-                        "Vary": "Accept-Encoding, Cookie",
-                    },
-                )
+        # Cache bytes only, never Response objects or Set-Cookie headers. A sync
+        # endpoint keeps file I/O, JSON escaping and compression off the event loop.
+        page_cache: OrderedDict[tuple[str, bool], bytes] = OrderedDict()
+        page_lock = threading.Lock()
 
+        @application.get("/", include_in_schema=False)
+        def serve_index(request: Request) -> Response:
             html_bytes, html_etag = index_cache.load()
+            headers = {
+                "ETag": html_etag,
+                "Cache-Control": "no-cache, private",
+                "Vary": "Accept-Encoding, Cookie",
+            }
+            if request.headers.get("if-none-match", "").strip() == "*":
+                return Response(status_code=304, headers=headers)
             if _INLINE_BOOTSTRAP_MARKER not in html_bytes:
                 return index_cache.build_response(request)
 
-            raw_cookie_uid = str(request.cookies.get("bilipulse_uid") or "").strip()
+            raw_uid = str(request.cookies.get("bilipulse_uid") or "").strip()
             cookie_uid = (
-                raw_cookie_uid
-                if raw_cookie_uid.isascii() and raw_cookie_uid.isdigit() and int(raw_cookie_uid) > 0
-                else None
+                raw_uid if raw_uid.isascii() and raw_uid.isdigit() and raw_uid.strip("0") else None
             )
             rev_before = event_bus.revision
-
-            def _build_bootstrap():
-                return assemble_bootstrap_dashboard_sync(
-                    request,
-                    target_uid=cookie_uid,
-                    hours=24,
-                    max_points=480,
-                    video_limit=50,
-                )
-
-            resolved_uid, dash_bytes, dash_etag, admin_auth = await asyncio.to_thread(
-                _build_bootstrap
+            resolved_uid, dash_bytes, dash_etag, admin_auth = assemble_bootstrap_dashboard_sync(
+                request, target_uid=cookie_uid, hours=24, max_points=480, video_limit=50
             )
-            combined_etag = (
-                f'W/"{hashlib.blake2b(f"{html_etag}|{dash_etag}|{rev_before}".encode(), digest_size=10).hexdigest()}"'
-            )
-            headers = {
-                "ETag": combined_etag,
-                "Cache-Control": "no-cache, private",
-                "Vary": "Accept-Encoding, Cookie",
-                "X-Data-Revision": str(rev_before),
-            }
-            if _etag_matches_header(request, combined_etag):
-                resp = Response(status_code=304, headers=headers)
-                if admin_auth.enabled and admin_auth.authenticated:
-                    await asyncio.to_thread(
-                        refresh_admin_session_cookie_if_needed, request, resp, active_db
-                    )
-                return resp
-
-            envelope_prefix = json.dumps(
+            # The dashboard digest covers the per-request auth state. Also include
+            # the requested UID: two stale cookies can resolve to the same account.
+            envelope = json.dumps(
                 {
                     "uid": resolved_uid,
                     "requested_uid": cookie_uid or "",
@@ -260,28 +229,41 @@ def create_app(
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8")
-            # Splice pre-serialized dashboard JSON directly into the envelope without re-parsing
-            inline_json = _escape_script_json_bytes(
-                envelope_prefix[:-1] + b',"data":' + dash_bytes + b"}"
-            )
-            inline_tag = (
-                b'<script id="bili-inline-bootstrap" type="application/json">'
-                + inline_json
-                + b"</script>"
-            )
-            full_html = html_bytes.replace(_INLINE_BOOTSTRAP_MARKER, inline_tag, 1)
-
-            if "gzip" in request.headers.get("accept-encoding", "").lower():
-                headers["Content-Encoding"] = "gzip"
-                body = gzip.compress(full_html, compresslevel=5)
+            digest = hashlib.blake2b(html_etag.encode() + envelope, digest_size=10).hexdigest()
+            etag = f'W/"{digest}"'
+            headers["ETag"] = etag
+            headers["X-Data-Revision"] = str(rev_before)
+            if _etag_matches_header(request, etag):
+                resp = Response(status_code=304, headers=headers)
             else:
-                body = full_html
-
-            resp = Response(content=body, media_type="text/html; charset=utf-8", headers=headers)
+                use_gzip = "gzip" in request.headers.get("accept-encoding", "").lower()
+                key = (etag, use_gzip)
+                with page_lock:
+                    body = page_cache.get(key)
+                    if body is not None:
+                        page_cache.move_to_end(key)
+                if body is None:
+                    inline_json = _escape_script_json_bytes(
+                        envelope[:-1] + b',"data":' + dash_bytes + b"}"
+                    )
+                    inline_tag = (
+                        b'<script id="bili-inline-bootstrap" type="application/json">'
+                        + inline_json + b"</script>"
+                    )
+                    body = html_bytes.replace(_INLINE_BOOTSTRAP_MARKER, inline_tag, 1)
+                    if use_gzip:
+                        body = gzip.compress(body, compresslevel=5)
+                    if len(body) <= 256 * 1024:
+                        with page_lock:
+                            page_cache[key] = body
+                            page_cache.move_to_end(key)
+                            while len(page_cache) > 8:
+                                page_cache.popitem(last=False)
+                if use_gzip:
+                    headers["Content-Encoding"] = "gzip"
+                resp = Response(content=body, media_type="text/html; charset=utf-8", headers=headers)
             if admin_auth.enabled and admin_auth.authenticated:
-                await asyncio.to_thread(
-                    refresh_admin_session_cookie_if_needed, request, resp, active_db
-                )
+                refresh_admin_session_cookie_if_needed(request, resp, active_db)
             return resp
 
         @application.get("/sw.js", include_in_schema=False)

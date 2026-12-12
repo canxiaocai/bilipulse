@@ -58,21 +58,7 @@ class SchedulerManager:
             self._started = True
         self.reschedule()
 
-        if hasattr(self.db, "warm_hot_caches"):
-            self.spawn_background_task(
-                self._safe_warm_hot_caches(),
-                name="startup_hot_cache_warm",
-            )
-        if hasattr(self.db, "prune_old_snapshots"):
-            self.spawn_background_task(
-                self._safe_prune_snapshots(),
-                name="startup_snapshot_retention",
-            )
-        if hasattr(self.db, "warm_launch_profiles_batch"):
-            self.spawn_background_task(
-                self._safe_warm_launch_profiles(initial_delay_sec=5.0),
-                name="startup_launch_profile_warm",
-            )
+        self.spawn_background_task(self._startup_maintenance(), name="startup_maintenance")
 
         # Check & crawl accounts lacking snapshots asynchronously so port binding never blocks
         self.spawn_background_task(
@@ -147,8 +133,16 @@ class SchedulerManager:
     async def _safe_warm_hot_caches(self) -> None:
         if not hasattr(self.db, "warm_hot_caches"):
             return
+
+        def _warm_default() -> int:
+            # Load the first dashboard right away, not every account's full
+            # history. Other charts are loaded once when a user opens them.
+            if hasattr(self.db, "resolve_dashboard_uid"):
+                return self.db.warm_hot_caches(uids=[self.db.resolve_dashboard_uid()])
+            return self.db.warm_hot_caches()
+
         try:
-            warmed = await asyncio.to_thread(self.db.warm_hot_caches)
+            warmed = await asyncio.to_thread(_warm_default)
             if warmed > 0:
                 logger.info("Warmed in-memory hot read caches for %d account(s)", warmed)
         except asyncio.CancelledError:
@@ -156,7 +150,14 @@ class SchedulerManager:
         except Exception:
             logger.exception("Startup hot cache warming failed")
 
-    async def _safe_prune_snapshots(self) -> None:
+    async def _startup_maintenance(self) -> None:
+        # Pruning invalidates the hot caches. Avoid racing it with the warmup
+        # or reading the same launch profiles from two jobs on a cold disk.
+        await self._safe_prune_snapshots(warm_profiles=False)
+        await self._safe_warm_hot_caches()
+        await self._safe_warm_launch_profiles(initial_delay_sec=5.0)
+
+    async def _safe_prune_snapshots(self, *, warm_profiles: bool = True) -> None:
         if not hasattr(self.db, "prune_old_snapshots"):
             return
         try:
@@ -172,7 +173,7 @@ class SchedulerManager:
             raise
         except Exception:
             logger.exception("Scheduled snapshot retention task failed")
-        if hasattr(self.db, "warm_launch_profiles_batch"):
+        if warm_profiles and hasattr(self.db, "warm_launch_profiles_batch"):
             await self._safe_warm_launch_profiles(initial_delay_sec=0.0, max_batches=12)
 
     async def _safe_warm_launch_profiles(

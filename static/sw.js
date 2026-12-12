@@ -1,68 +1,41 @@
 /**
- * BiliPulse // SIGNAL STUDIO — Instant App-Shell Service Worker
- * - Versioned /static/*?v=... assets: Cache-First (0ms disk hit)
- * - Navigation '/' (App Shell): Stale-While-Revalidate (~5ms instant paint, background update)
- * - /api/* and SSE (/api/events): Always bypass SW completely
+ * BiliPulse // SIGNAL STUDIO — versioned, public app shell.
+ * The server still inlines live data on an uncontrolled first visit to /.
+ * Only the static template goes into Cache Storage, never a personalized page.
  */
 
-const CACHE_VERSION = "bilipulse-shell-v20261211a";
-const ASSET_CACHE = "bilipulse-assets-v20261211a";
+const CACHE_VERSION = "bilipulse-shell-v20261213a";
+const ASSET_CACHE = "bilipulse-assets-v20261213a";
 const ALLOWED_CACHES = new Set([CACHE_VERSION, ASSET_CACHE]);
+const SHELL_URL = "/static/index.html?v=20261213a";
 
 const PRECACHE_URLS = [
-  "/static/tokens-layout.css?v=20261211a",
-  "/static/styles.css?v=20261211a",
-  "/static/app.js?v=20261211a",
-  "/static/cache-store.js?v=20261211a",
-  "/static/charts.js?v=20261211a",
-  "/static/motion.js?v=20261211a",
-  "/static/demo-data.js?v=20261211a",
+  "/static/tokens-layout.css?v=20261213a",
+  "/static/styles.css?v=20261213a",
+  "/static/app.js?v=20261213a",
+  "/static/cache-store.js?v=20261213a",
+  "/static/charts.js?v=20261213a",
+  "/static/motion.js?v=20261213a",
+  "/static/demo-data.js?v=20261213a",
 ];
 
-const INLINE_BOOTSTRAP_RE =
-  /<script id="bili-inline-bootstrap" type="application\/json">[\s\S]*?<\/script>/;
-
-async function stripInlineBootstrap(response) {
-  try {
-    const html = await response.text();
-    const cleaned = INLINE_BOOTSTRAP_RE.test(html)
-      ? html.replace(INLINE_BOOTSTRAP_RE, "")
-      : html;
-    return new Response(cleaned, {
-      status: 200,
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-cache",
-      },
-    });
-  } catch {
-    return response;
+async function cachePublicShell() {
+  const response = await fetch(SHELL_URL, { credentials: "omit", redirect: "error" });
+  if (!response.ok) throw new Error("App shell unavailable");
+  const html = await response.clone().text();
+  if (!html.includes("<!--__BILI_INLINE_BOOTSTRAP__-->") || html.includes('id="bili-inline-bootstrap"')) {
+    throw new Error("Expected a public app shell");
   }
+  const cache = await caches.open(CACHE_VERSION);
+  await cache.put(SHELL_URL, response);
 }
 
 self.addEventListener("install", (event) => {
+  // Keep the previous worker active if any required file fails to download.
   event.waitUntil(
     Promise.all([
-      caches
-        .open(CACHE_VERSION)
-        .then(async (cache) => {
-          try {
-            const resp = await fetch(
-              new Request("/", { credentials: "same-origin", cache: "no-cache" })
-            );
-            if (resp && resp.ok && resp.status === 200) {
-              const shellResp = await stripInlineBootstrap(resp);
-              await cache.put(new Request("/", { credentials: "same-origin" }), shellResp);
-            }
-          } catch {}
-        }),
-      caches.open(ASSET_CACHE).then((cache) =>
-        Promise.allSettled(
-          PRECACHE_URLS.map((url) =>
-            cache.add(new Request(url, { credentials: "same-origin" }))
-          )
-        )
-      ),
+      cachePublicShell(),
+      caches.open(ASSET_CACHE).then((cache) => cache.addAll(PRECACHE_URLS)),
     ]).then(() => self.skipWaiting())
   );
 });
@@ -74,7 +47,7 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => !ALLOWED_CACHES.has(key))
+            .filter((key) => /^bilipulse-(shell|assets)-v/.test(key) && !ALLOWED_CACHES.has(key))
             .map((key) => caches.delete(key))
         )
       )
@@ -110,28 +83,14 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // App shell navigation ('/' or '/index.html' ONLY): Stale-While-Revalidate
   if (url.pathname === "/" || url.pathname === "/index.html") {
     event.respondWith(
       caches.open(CACHE_VERSION).then(async (cache) => {
-        const cacheKey = new Request("/", { credentials: "same-origin" });
-        const cached = await cache.match(cacheKey);
-        const networkPromise = fetch(request)
-          .then(async (fresh) => {
-            if (fresh && fresh.ok && fresh.status === 200) {
-              const shellCopy = await stripInlineBootstrap(fresh.clone());
-              cache.put(cacheKey, shellCopy).catch(() => {});
-            }
-            return fresh;
-          })
-          .catch(() => null);
-
-        if (cached) {
-          event.waitUntil(networkPromise);
-          return cached;
-        }
-        const net = await networkPromise;
-        return net || new Response("Offline", { status: 503 });
+        const shell = await cache.match(SHELL_URL);
+        if (shell) return shell;
+        // Cache eviction: allow the server to bootstrap this visit, without caching user data.
+        return fetch(url.pathname === "/" ? request : "/")
+          .catch(() => new Response("Offline", { status: 503 }));
       })
     );
   }

@@ -9,22 +9,19 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261211a";
+} from "./charts.js?v=20261213a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261211a";
+} from "./motion.js?v=20261213a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
   clearBootSnapshot,
-  writeBootEtag,
-  clearBootEtag,
   idbPut,
-  idbPutMany,
   idbGetAllRecent,
   idbDelete,
   idbDeleteByPrefix,
@@ -32,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261211a";
+} from "./cache-store.js?v=20261213a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -40,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261211a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261213a").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -100,13 +97,14 @@ const LIVE_SYNC_DEBOUNCE_MS = 220;
 const ACCOUNTS_REFRESH_DEBOUNCE_MS = 3500;
 const FOCUS_SYNC_MIN_GAP_MS = 3000;
 const LEADERBOARD_PAGE_SIZE = 50;
+const LEADERBOARD_API_MAX = 5000;
 const DASHBOARD_CHART_MAX_POINTS = 480;
 const DASHBOARD_CACHE_MAX_ENTRIES = 32;
 const CACHE_SOFT_TTL_MS = 180000;
 const ACCOUNT_PREFETCH_DELAY_MS = 30;
 const ACCOUNT_SWITCH_LOADING_DELAY_MS = 120;
 const VIDEO_HISTORY_CACHE_MAX_ENTRIES = 64;
-const VIDEO_PREFETCH_DELAY_MS = 45;
+const VIDEO_PREFETCH_DELAY_MS = 180;
 const VIDEO_MODAL_LOADING_DELAY_MS = 95;
 const VIDEO_BENCH_CACHE_FRESH_MS = 60000;
 const VIDEO_BENCH_CACHE_STALE_MS = 180000;
@@ -146,9 +144,6 @@ const state = {
   videoHistoryPrefetch: null,
   videoBenchPrefetch: null,
   videoDetailPrefetch: null,
-  idlePrewarmedUids: new Set(),
-  idlePrewarmMultiDone: new Set(),
-  idlePrewarmTimer: null,
   compareBoardDirty: true,
   snapshotCache: new Map(),
   dashboardCache: new Map(),
@@ -470,9 +465,6 @@ async function apiFetch(url, options = {}) {
     const respEtag = resp.headers?.get("ETag");
     if (respEtag) {
       setCachedEtagEntry(url, respEtag, data);
-      if (String(url).startsWith("/api/dashboard?hours=24&max_points=480&include_accounts=true")) {
-        writeBootEtag(url, respEtag);
-      }
     }
   }
   return data;
@@ -793,10 +785,6 @@ async function activateDemoMode({ showNotification = true } = {}) {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
     state.pollIntervalMs = 0;
-  }
-  if (state.idlePrewarmTimer) {
-    clearTimeout(state.idlePrewarmTimer);
-    state.idlePrewarmTimer = null;
   }
   if (state.dashboardAbortController) {
     state.dashboardAbortController.abort();
@@ -2175,7 +2163,6 @@ async function switchAccount(uid) {
       instant: true,
       fromCache: true,
     });
-    scheduleIdlePrewarm(targetUid);
 
     if (cached.isFresh) {
       if (freshSnaps === null) {
@@ -2205,7 +2192,6 @@ async function switchAccount(uid) {
     includeAccounts: false,
     showLoading: true,
   });
-  scheduleIdlePrewarm(targetUid);
 }
 
 /* ---------- Bilibili Image Acceleration & Fallback ---------- */
@@ -2306,14 +2292,10 @@ function invalidateUidCache(uid) {
   const cleanUid = String(uid || "").trim();
   if (!cleanUid) return;
   state.uidCacheEpochs.set(cleanUid, (state.uidCacheEpochs.get(cleanUid) || 0) + 1);
-  state.idlePrewarmMultiDone.delete(cleanUid);
-  state.idlePrewarmedUids.delete(cleanUid);
 }
 
 function invalidateAllCaches() {
   state.globalCacheEpoch += 1;
-  state.idlePrewarmMultiDone.clear();
-  state.idlePrewarmedUids.clear();
 }
 
 function clearAllClientCaches() {
@@ -2322,8 +2304,6 @@ function clearAllClientCaches() {
   state.videoHistoryCache.clear();
   state.launchBenchmarkCache.clear();
   state.uidCacheEpochs.clear();
-  state.idlePrewarmMultiDone.clear();
-  state.idlePrewarmedUids.clear();
   state.globalCacheEpoch += 1;
   clearCachedEtags();
   clearBootSnapshot();
@@ -2381,13 +2361,10 @@ function cacheDashboardData(
     state.dashboardCache.delete(oldestKey);
   }
 
-  if (persist && !state.demoMode) {
-    const idbPayload = {
-      ...entry,
-      top_videos: entry.top_videos.slice(0, 80),
-      allVideosLoaded: entry.allVideosLoaded && entry.top_videos.length <= 80,
-    };
-    idbPut(`dash:${cleanUid}`, idbPayload);
+  // Expanded unions are online-first. Slicing one can drop the entire plays board;
+  // keep the previous complete default preview on disk instead.
+  if (persist && !state.demoMode && entry.top_videos.length <= LEADERBOARD_PAGE_SIZE * 2) {
+    idbPut(`dash:${cleanUid}`, entry);
   }
 }
 
@@ -3652,11 +3629,7 @@ function renderDashboard(
   renderCompareBoard();
 
   if (!state.demoMode && !instant && data.settings?.uid) {
-    writeBootSnapshot(
-      data.settings.uid,
-      { ...data, accounts: state.accounts },
-      state.hours
-    );
+    writeBootSnapshot(data.settings.uid, data, state.hours, state.accounts);
   }
 }
 
@@ -3826,7 +3799,7 @@ async function fetchVideoHistoryPayload(bvid, hours, { signal, priority } = {}) 
   };
 }
 
-function scheduleVideoHistoryPrefetch(bvid) {
+function scheduleVideoHistoryPrefetch(bvid, row) {
   const cleanBvid = String(bvid || "").trim();
   if (!cleanBvid || state.demoMode) return;
   if (state.modalBvid === cleanBvid) return;
@@ -3850,7 +3823,12 @@ function scheduleVideoHistoryPrefetch(bvid) {
 
   state.videoHistoryPrefetchTimer = setTimeout(() => {
     state.videoHistoryPrefetchTimer = null;
-    if (state.demoMode || state.modalBvid === cleanBvid) return;
+    // A quick pass over a row or a pointerdown that already requested /detail
+    // should not start a second history request.
+    if (
+      state.demoMode || document.hidden || state.modalBvid === cleanBvid ||
+      state.videoDetailPrefetch?.bvid === cleanBvid || !row.matches(":hover, :focus-within")
+    ) return;
 
     const latestHours = Math.max(0, Math.round(Number(state.hours ?? 24)));
     const fresh = getCachedVideoHistory(cleanBvid, latestHours);
@@ -6861,12 +6839,21 @@ async function fetchDashboardPayload({
   return data;
 }
 
+// Both boards share the union of their top N. Omit the cap only past the API limit.
+function leaderboardVideoLimit(nextLimit = 0) {
+  const limit = Math.max(LEADERBOARD_PAGE_SIZE, state.onlineLimit, state.playsLimit, nextLimit);
+  return limit <= LEADERBOARD_API_MAX ? limit : null;
+}
+
 async function expandLeaderboard(spec) {
   if (!spec) return;
   const prevLimit = Number(state[spec.limitKey] || LEADERBOARD_PAGE_SIZE);
   const nextLimit = prevLimit + LEADERBOARD_PAGE_SIZE;
 
-  if (state.demoMode || state.allVideosLoaded || state.videos.length >= state.totalVideos) {
+  if (
+    state.demoMode || state.allVideosLoaded || state.videos.length >= state.totalVideos ||
+    nextLimit <= Math.max(state.onlineLimit, state.playsLimit)
+  ) {
     state[spec.limitKey] = nextLimit;
     renderLeaderboardColumn(state.videos, spec);
     return;
@@ -6887,7 +6874,7 @@ async function expandLeaderboard(spec) {
   const prevLabel = expandBtn?.textContent || "";
   if (expandBtn) {
     expandBtn.disabled = true;
-    expandBtn.textContent = "正在加载完整视频列表...";
+    expandBtn.textContent = "正在加载更多视频...";
   }
 
   let committed = false;
@@ -6896,30 +6883,33 @@ async function expandLeaderboard(spec) {
       uid: targetUid,
       lightweight: "true",
     });
+    const limit = leaderboardVideoLimit(nextLimit);
+    if (limit !== null) params.set("top_limit", String(limit));
     const res = await apiFetch(`/api/videos?${params.toString()}`, {
       timeoutMs: 15000,
       signal: controller.signal,
     });
     if (state.demoMode) return;
     if (String(state.activeUid || state.backendUid || "").trim() !== targetUid) return;
-    const fullVideos = Array.isArray(res?.videos) ? res.videos : [];
+    if (controller.signal.aborted || (res?.uid && String(res.uid) !== targetUid)) return;
+    const videos = Array.isArray(res?.videos) ? res.videos : [];
     state[spec.limitKey] = nextLimit;
-    state.videos = fullVideos;
-    state.totalVideos = fullVideos.length;
-    state.allVideosLoaded = true;
+    state.videos = videos;
+    state.totalVideos = Math.max(Number(res?.total_videos || 0), videos.length);
+    state.allVideosLoaded = videos.length >= state.totalVideos;
     if (state.dashboard) {
       state.dashboard = {
         ...state.dashboard,
-        top_videos: fullVideos,
-        total_videos: fullVideos.length,
+        top_videos: videos,
+        total_videos: state.totalVideos,
       };
-      cacheDashboardData(targetUid, state.dashboard, { allVideosLoaded: true });
+      cacheDashboardData(targetUid, state.dashboard);
     }
     committed = true;
     renderLeaderboards(state.videos);
   } catch (err) {
     if (isAbortError(err)) return;
-    showToast(`加载完整视频列表失败: ${err.message}`, "err");
+    showToast(`加载更多视频失败: ${err.message}`, "err");
   } finally {
     if (expandBtn) {
       expandBtn.disabled = false;
@@ -7101,10 +7091,8 @@ async function loadDashboard({
   }
 
   const videoLimit =
-    targetUid &&
-    targetUid === String(state.activeUid || "").trim() &&
-    state.allVideosLoaded
-      ? Math.max(LEADERBOARD_PAGE_SIZE, Number(state.onlineLimit || 0), Number(state.playsLimit || 0))
+    targetUid && targetUid === String(state.activeUid || "").trim()
+      ? leaderboardVideoLimit()
       : LEADERBOARD_PAGE_SIZE;
 
   try {
@@ -7144,6 +7132,11 @@ async function loadDashboard({
     const resolvedUid = String(state.activeUid || state.backendUid || "").trim();
     if (targetUid && resolvedUid !== targetUid && getStoredActiveUid() === targetUid) {
       setStoredActiveUid("");
+    }
+    // An expansion can finish while an earlier, smaller dashboard poll is in flight.
+    if (resolvedUid === targetUid && videoLimit !== leaderboardVideoLimit() &&
+        state.dashboard?.settings?.uid === resolvedUid) {
+      data = { ...data, top_videos: state.videos, total_videos: state.totalVideos };
     }
     const fetchedSnaps = Array.isArray(data?.snapshots) ? data.snapshots : [];
 
@@ -8041,17 +8034,17 @@ function bindEvents(settingsValidator, accountValidator, zoneLookupValidator) {
   // Delegated click, hover prefetch & keyboard trigger for Video Oscilloscope Drawer
   const overviewPanelEl = document.getElementById("tab-overview");
   overviewPanelEl?.addEventListener("pointerover", (ev) => {
-    if (!(ev.target instanceof Element)) return;
+    if (ev.pointerType === "touch" || !(ev.target instanceof Element)) return;
     const trigger = ev.target.closest(".rank-row");
     if (trigger?.dataset.bvid) {
-      scheduleVideoHistoryPrefetch(trigger.dataset.bvid);
+      scheduleVideoHistoryPrefetch(trigger.dataset.bvid, trigger);
     }
   });
   overviewPanelEl?.addEventListener("focusin", (ev) => {
     if (!(ev.target instanceof Element)) return;
     const trigger = ev.target.closest(".rank-row");
     if (trigger?.dataset.bvid) {
-      scheduleVideoHistoryPrefetch(trigger.dataset.bvid);
+      scheduleVideoHistoryPrefetch(trigger.dataset.bvid, trigger);
     }
   });
 
@@ -8580,7 +8573,7 @@ function bindEvents(settingsValidator, accountValidator, zoneLookupValidator) {
   });
 }
 
-/* ---------- Persistent Cache Hydration & Smart Idle Prewarming ---------- */
+/* ---------- Persistent Cache Hydration ---------- */
 
 async function hydrateCachesFromIndexedDB() {
   try {
@@ -8622,142 +8615,6 @@ async function hydrateCachesFromIndexedDB() {
   }
 }
 
-function scheduleIdlePrewarm(activeUid) {
-  if (state.demoMode || document.hidden) return;
-  if (navigator.connection?.saveData) return;
-  const cleanUid = String(activeUid || state.activeUid || state.backendUid || "").trim();
-  if (!cleanUid) return;
-
-  if (state.idlePrewarmTimer) {
-    clearTimeout(state.idlePrewarmTimer);
-    state.idlePrewarmTimer = null;
-  }
-
-  const runWarm = async () => {
-    if (state.demoMode || document.hidden) return;
-    const currentUid = String(state.activeUid || state.backendUid || cleanUid).trim();
-    if (!currentUid) return;
-
-    // 1) Prewarm all time-window snapshots (7d, 30d, all) for active account in 1 single RTT
-    if (!state.idlePrewarmMultiDone.has(currentUid)) {
-      const missingWindows = [168, 720, 0].filter(
-        (h) => getCachedOverviewSnapshots(currentUid, h) === null
-      );
-      if (missingWindows.length > 0) {
-        const multiReqStamp = getUidCacheStamp(currentUid);
-        state.idlePrewarmMultiDone.add(currentUid);
-        try {
-          const qs = new URLSearchParams({
-            uid: currentUid,
-            hours: missingWindows.join(","),
-            max_points: String(DASHBOARD_CHART_MAX_POINTS),
-          });
-          const res = await apiFetch(`/api/snapshots/multi?${qs.toString()}`, {
-            timeoutMs: 20000,
-            priority: "low",
-          });
-          if (state.demoMode) return;
-          if (getUidCacheStamp(currentUid) !== multiReqStamp) return;
-          const windows = res?.windows || {};
-          const idbBatch = [];
-          for (const [hKey, item] of Object.entries(windows)) {
-            const hNum = Math.max(0, Math.round(Number(hKey) || 0));
-            const snaps = Array.isArray(item?.snapshots) ? item.snapshots : [];
-            cacheOverviewSnapshots(currentUid, hNum, snaps, {
-              downsampled: Boolean(item?.downsampled),
-              persist: false,
-            });
-            const entry = state.snapshotCache.get(`${currentUid}:${hNum}`);
-            if (entry) idbBatch.push([`snaps:${currentUid}:${hNum}`, entry]);
-          }
-          if (idbBatch.length > 0) idbPutMany(idbBatch);
-        } catch {
-          state.idlePrewarmMultiDone.delete(currentUid);
-        }
-      } else {
-        state.idlePrewarmMultiDone.add(currentUid);
-      }
-    }
-
-    if (state.demoMode || document.hidden) return;
-
-    // 2) Gently prewarm up to 6 neighboring accounts in a single small batch (hover handles the rest)
-    const targetHours = Math.max(0, Math.round(Number(state.hours) || 24));
-    const PREWARM_MAX_OTHER_ACCOUNTS = 6;
-    const otherUids = (state.accounts || [])
-      .map((a) => String(a.uid || "").trim())
-      .filter((u) => {
-        if (!u || u === currentUid || state.idlePrewarmedUids.has(u)) return false;
-        const cached = getCachedDashboardEntry(u);
-        const cachedSnaps = getCachedOverviewSnapshots(u, targetHours);
-        return !(cached?.isFresh && cachedSnaps !== null);
-      })
-      .slice(0, PREWARM_MAX_OTHER_ACCOUNTS);
-
-    const CHUNK_SIZE = 6;
-    for (let i = 0; i < otherUids.length; i += CHUNK_SIZE) {
-      if (state.demoMode || document.hidden) break;
-      const chunk = otherUids.slice(i, i + CHUNK_SIZE);
-      const chunkStamps = new Map(chunk.map((u) => [u, getUidCacheStamp(u)]));
-      chunk.forEach((u) => state.idlePrewarmedUids.add(u));
-      try {
-        const qs = new URLSearchParams({
-          uids: chunk.join(","),
-          hours: String(targetHours),
-          max_points: "320",
-          video_limit: String(LEADERBOARD_PAGE_SIZE),
-        });
-        const res = await apiFetch(`/api/dashboard/batch?${qs.toString()}`, {
-          timeoutMs: 25000,
-          priority: "low",
-        });
-        if (state.demoMode) break;
-        const dashboards = res?.dashboards || {};
-        const idbBatch = [];
-        for (const [u, d] of Object.entries(dashboards)) {
-          if (!d || typeof d !== "object") continue;
-          if (getUidCacheStamp(u) !== chunkStamps.get(u)) continue;
-          cacheDashboardData(u, d, { persist: false });
-          const dashEntry = state.dashboardCache.get(u);
-          if (dashEntry) {
-            idbBatch.push([
-              `dash:${u}`,
-              {
-                ...dashEntry,
-                top_videos: (dashEntry.top_videos || []).slice(0, 80),
-                allVideosLoaded:
-                  dashEntry.allVideosLoaded && (dashEntry.top_videos || []).length <= 80,
-              },
-            ]);
-          }
-          const snaps = Array.isArray(d.snapshots) ? d.snapshots : [];
-          cacheOverviewSnapshots(u, targetHours, snaps, {
-            downsampled: Boolean(d.snapshots_downsampled),
-            persist: false,
-          });
-          const snapEntry = state.snapshotCache.get(`${u}:${targetHours}`);
-          if (snapEntry) idbBatch.push([`snaps:${u}:${targetHours}`, snapEntry]);
-        }
-        if (idbBatch.length > 0) idbPutMany(idbBatch);
-      } catch {
-        chunk.forEach((u) => state.idlePrewarmedUids.delete(u));
-        break;
-      }
-    }
-  };
-
-  state.idlePrewarmTimer = setTimeout(() => {
-    state.idlePrewarmTimer = null;
-    if (typeof window.requestIdleCallback === "function") {
-      window.requestIdleCallback(() => {
-        runWarm().catch(() => {});
-      }, { timeout: 2500 });
-    } else {
-      runWarm().catch(() => {});
-    }
-  }, 1200);
-}
-
 /* ---------- Application Boot ---------- */
 
 async function init() {
@@ -8786,7 +8643,9 @@ async function init() {
   const storedUid = getStoredActiveUid();
   const initHours = Math.max(0, Math.round(Number(state.hours) || 0));
   let hydratedFromBoot = false;
-  const bootSnap = readBootSnapshot(storedUid, initHours);
+  const early = window.__biliEarlyBootstrap;
+  window.__biliEarlyBootstrap = null;
+  const bootSnap = readBootSnapshot(storedUid, initHours, early?.snapshot);
   if (bootSnap?.dashboard?.settings?.uid) {
     const bootData = bootSnap.dashboard;
     const bootUid = String(bootData.settings.uid).trim();
@@ -8816,7 +8675,7 @@ async function init() {
   }
 
   // 2) Load multi-account / multi-window IndexedDB cache in parallel with network fetch
-  const idbHydratePromise = hydrateCachesFromIndexedDB();
+  void hydrateCachesFromIndexedDB();
 
   // 3) Consume early <head> parallel fetch (already in flight while CSS/JS loaded!) or fetch fresh
   let initialData = null;
@@ -8824,8 +8683,6 @@ async function init() {
   const bootSeq = state.dashboardReqSeq;
   const bootUid = state.activeUid;
   const reqGlobalEpoch = state.globalCacheEpoch;
-  const early = window.__biliEarlyBootstrap;
-  window.__biliEarlyBootstrap = null;
   try {
     if (early && early.hours === initHours && early.uid === storedUid && early.promise) {
       const earlyRes = await early.promise;
@@ -8833,12 +8690,15 @@ async function init() {
         if (earlyRes.rev > state.liveEventRev) {
           state.liveEventRev = earlyRes.rev;
         }
-        if (hydratedFromBoot && bootSnap?.dashboard) {
+        if (
+          hydratedFromBoot &&
+          bootSnap?.validator?.url === earlyRes.url &&
+          bootSnap.validator.etag === earlyRes.etag
+        ) {
           initialData = bootSnap.dashboard;
           initialNotModified = true;
           if (earlyRes.etag && earlyRes.url && !state.demoMode) {
             setCachedEtagEntry(earlyRes.url, earlyRes.etag, initialData);
-            writeBootEtag(earlyRes.url, earlyRes.etag);
           }
           const resolvedEarlyUid = String(initialData?.settings?.uid || storedUid || "").trim();
           if (resolvedEarlyUid && !state.demoMode && state.globalCacheEpoch === reqGlobalEpoch) {
@@ -8850,8 +8710,6 @@ async function init() {
               { downsampled: Boolean(initialData.snapshots_downsampled), persist: false }
             );
           }
-        } else {
-          clearBootEtag();
         }
       } else if (earlyRes?.data) {
         initialData = earlyRes.data;
@@ -8860,7 +8718,6 @@ async function init() {
         }
         if (earlyRes.etag && earlyRes.url && !state.demoMode) {
           setCachedEtagEntry(earlyRes.url, earlyRes.etag, initialData);
-          writeBootEtag(earlyRes.url, earlyRes.etag);
         }
         const resolvedEarlyUid = String(initialData?.settings?.uid || storedUid || "").trim();
         if (resolvedEarlyUid && !state.demoMode && state.globalCacheEpoch === reqGlobalEpoch) {
@@ -8921,11 +8778,6 @@ async function init() {
       if (Number(state.hours) !== initHours) {
         loadOverviewSnapshots(state.hours, { animateCharts: false, uid: state.backendUid });
       }
-      idbHydratePromise.then(() => {
-        if (!state.demoMode) {
-          scheduleIdlePrewarm(state.backendUid);
-        }
-      });
     }
   } else if (initialData?.admin_auth) {
     syncAdminAuthState(initialData.admin_auth);

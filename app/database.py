@@ -1,7 +1,10 @@
 from array import array
 import bisect
 from collections import OrderedDict
+from heapq import merge
+from itertools import islice
 import json
+from operator import itemgetter
 import os
 import sqlite3
 import threading
@@ -360,6 +363,46 @@ _NUMERIC_SETTING_BOUNDS: dict[str, int] = {
 }
 
 
+class _ProfilePlays:
+    """Packed, searchable play samples for the in-memory launch profile LRU.
+
+    The on-disk v1 format stays unchanged. Benchmarks use raw observations,
+    while curves need a running maximum if the source ever revises plays down.
+    """
+
+    __slots__ = ("offsets", "counts", "peaks")
+
+    def __init__(self, points: Iterable[tuple[int, int]]) -> None:
+        self.offsets = array("q")
+        self.counts = array("q")
+        self.peaks = self.counts
+        peak = 0
+        for offset, count in points:
+            self.offsets.append(offset)
+            if count < peak and self.peaks is self.counts:
+                self.peaks = self.counts[:]
+            self.counts.append(count)
+            peak = max(peak, count)
+            if self.peaks is not self.counts:
+                self.peaks.append(peak)
+
+    @classmethod
+    def from_profile(cls, profile: dict[str, Any]) -> "_ProfilePlays":
+        points = profile.get("p")
+        return points if isinstance(points, cls) else cls(points or ())
+
+    def bounds(
+        self, offset: int, *, monotone: bool = False
+    ) -> tuple[Optional[tuple[int, int]], Optional[tuple[int, int]]]:
+        counts = self.peaks if monotone else self.counts
+        pos = bisect.bisect_right(self.offsets, offset)
+        before = (self.offsets[pos - 1], counts[pos - 1]) if pos else None
+        if before is not None and before[0] == offset:
+            return before, before
+        after = (self.offsets[pos], counts[pos]) if pos < len(counts) else None
+        return before, after
+
+
 class _UidSnapSeries:
     """Compact in-memory account snapshot series for sub-millisecond chart & daily-delta queries."""
 
@@ -414,6 +457,9 @@ class Database:
         self._launch_profile_cache: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
         self._launch_profile_lock = threading.Lock()
         self._hot_cache_lock = threading.RLock()
+        # Coalesce concurrent cold chart reads without holding the global cache
+        # lock during SQLite I/O. Keep lock count independent of requested UIDs.
+        self._series_load_locks = tuple(threading.Lock() for _ in range(64))
         self._settings_cache: Optional[tuple[int, dict[str, str]]] = None
         self._accounts_rows_cache: Optional[tuple[tuple[int, int], list[dict[str, Any]]]] = None
         self._uid_snap_series_cache: OrderedDict[str, _UidSnapSeries] = OrderedDict()
@@ -670,32 +716,54 @@ class Database:
                 self._accounts_rows_cache = (ver, items)
         return items
 
+    def _cached_snap_series(self, uid: str, ver: tuple[int, int]) -> Optional[_UidSnapSeries]:
+        with self._hot_cache_lock:
+            cached = self._uid_snap_series_cache.get(uid)
+            if cached is not None and cached.ver == ver:
+                self._uid_snap_series_cache.move_to_end(uid)
+                return cached
+        return None
+
     def _get_uid_snap_series(self, uid: str) -> _UidSnapSeries:
         clean_uid = str(uid or "").strip()
         if not clean_uid:
             return _UidSnapSeries(
                 (0, 0), array("q"), array("q"), array("q"), array("q"), [], (None, None)
             )
-        ver = self.get_uid_snap_version(clean_uid)
-        with self._hot_cache_lock:
-            cached = self._uid_snap_series_cache.get(clean_uid)
-            if cached is not None and cached.ver == ver:
-                self._uid_snap_series_cache.move_to_end(clean_uid)
-                return cached
+        cached = self._cached_snap_series(clean_uid, self.get_uid_snap_version(clean_uid))
+        if cached is not None:
+            return cached
+        lock = self._series_load_locks[hash(clean_uid) % len(self._series_load_locks)]
+        with lock:
+            ver = self.get_uid_snap_version(clean_uid)
+            return self._cached_snap_series(clean_uid, ver) or self._load_uid_snap_series(clean_uid, ver)
 
+    def _load_uid_snap_series(self, clean_uid: str, ver: tuple[int, int]) -> _UidSnapSeries:
+        ts_arr = array("q")
+        id_arr = array("q")
+        fc_arr = array("q")
+        ov_arr = array("q")
+        iso_list: list[str] = []
+        none_i64 = _NONE_I64
         with self.read_connection() as conn:
             cur = conn.cursor()
             cur.row_factory = None
-            # Forward scan of idx_snapshots_uid_ts_cover (zero temp sort!)
-            desc_rows = cur.execute(
+            # Walk the covering index backwards into the final arrays. Avoid holding
+            # a second copy of the account's entire history as Python tuples.
+            for ts, row_id, followers, viewers, iso in cur.execute(
                 """
                 SELECT collected_at_ts, id, follower_count, online_viewers_total, collected_at
                 FROM account_snapshots
                 WHERE uid = ?
-                ORDER BY collected_at_ts DESC, id DESC
+                ORDER BY collected_at_ts ASC, id ASC
                 """,
                 (clean_uid,),
-            ).fetchall()
+            ):
+                ts_arr.append(int(ts or 0))
+                id_arr.append(row_id)
+                fc_arr.append(none_i64 if followers is None else int(followers))
+                ov_arr.append(none_i64 if viewers is None else int(viewers))
+                iso_list.append(iso or "")
             latest_rows = conn.execute(
                 """
                 SELECT * FROM account_snapshots
@@ -711,21 +779,6 @@ class Database:
             latest_items[0] if len(latest_items) >= 1 else None,
             latest_items[1] if len(latest_items) >= 2 else None,
         )
-
-        ts_arr = array("q")
-        id_arr = array("q")
-        fc_arr = array("q")
-        ov_arr = array("q")
-        iso_list: list[str] = []
-        none_i64 = _NONE_I64
-        for row in reversed(desc_rows):
-            ts_arr.append(int(row[0] or 0))
-            id_arr.append(int(row[1] or 0))
-            fc_val = row[2]
-            ov_val = row[3]
-            fc_arr.append(none_i64 if fc_val is None else int(fc_val))
-            ov_arr.append(none_i64 if ov_val is None else int(ov_val))
-            iso_list.append(str(row[4] or ""))
 
         series = _UidSnapSeries(ver, ts_arr, id_arr, fc_arr, ov_arr, iso_list, latest_two)
         end_ver = self.get_uid_snap_version(clean_uid)
@@ -1103,6 +1156,29 @@ class Database:
             return (stored_min, snap_min, stored_min)
         return (0, None, None)
 
+    @staticmethod
+    def _snapshot_origins(conn: sqlite3.Connection) -> Iterator[tuple[str, int]]:
+        """Seek to each UID's oldest snapshot, including UIDs no longer monitored.
+
+        GROUP BY uid, even with a covering index, visits every historical row.
+        The (uid, timestamp DESC, id DESC) index lets us skip directly between
+        UIDs and then read just the last entry for each one.
+        """
+        row = conn.execute("SELECT uid FROM account_snapshots ORDER BY uid LIMIT 1").fetchone()
+        while row is not None:
+            uid = row[0]
+            oldest = conn.execute(
+                """SELECT collected_at_ts FROM account_snapshots
+                   WHERE uid = ? ORDER BY collected_at_ts ASC, id ASC LIMIT 1""",
+                (uid,),
+            ).fetchone()
+            if oldest is not None:
+                yield uid, int(oldest[0])
+            row = conn.execute(
+                "SELECT uid FROM account_snapshots WHERE uid > ? ORDER BY uid LIMIT 1",
+                (uid,),
+            ).fetchone()
+
     def init_schema(self) -> None:
         with self._write_lock:
             setup_conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
@@ -1446,13 +1522,8 @@ class Database:
                     "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
                     [(key, str(default_val), now) for key, default_val in DEFAULT_SETTINGS.items()],
                 )
-                for min_row in conn.execute(
-                    "SELECT uid, MIN(collected_at_ts) AS min_ts FROM account_snapshots GROUP BY uid"
-                ).fetchall():
-                    if min_row["min_ts"] is not None:
-                        self._record_monitoring_started_ts(
-                            conn, str(min_row["uid"]), int(min_row["min_ts"]), now
-                        )
+                for uid, oldest_ts in self._snapshot_origins(conn):
+                    self._record_monitoring_started_ts(conn, uid, oldest_ts, now)
                 self._migrate_online_count_rule(conn, now)
                 self._migrate_initial_account(conn, now)
                 self._migrate_global_cookie(conn, now)
@@ -3400,19 +3471,37 @@ class Database:
 
     def get_crawl_videos(self, uid: str) -> list[dict[str, Any]]:
         """Fetch minimal video scheduling/polling fields without parsing cids_json or resolving UI zone metadata."""
+        return self._query_crawl_videos(uid)
+
+    def get_fast_pulse_videos(
+        self, uid: str, *, now_ts: float, new_pub_window_sec: int
+    ) -> list[dict[str, Any]]:
+        """Only materialize T0 candidates; online and stats have independent due/backoff rules."""
+        return self._query_crawl_videos(uid, fast_window=(now_ts - new_pub_window_sec, now_ts))
+
+    def _query_crawl_videos(
+        self, uid: str, *, fast_window: Optional[tuple[float, float]] = None
+    ) -> list[dict[str, Any]]:
+        sql = """
+            SELECT bvid, pubdate, play_count, like_count, coin_count, reply_count,
+                   tags_synced_at, tid, tid_v2, zone_synced, stats_synced_at, stats_play_count,
+                   stats_backoff_until_ts, online_backoff_until_ts, cids_json,
+                   last_online_count, last_checked_at, hot_until_ts, fast_until_ts,
+                   zero_online_streak, play_rate_per_hour
+            FROM videos
+            WHERE uid = ?
+        """
+        params: tuple[Any, ...] = (uid,)
+        if fast_window is not None:
+            # Match classify_video_tier's T0 branch, including the strict sticky-time boundary.
+            min_pubdate, now_ts = fast_window
+            sql += """
+                AND ((pubdate > 0 AND pubdate >= ?) OR last_online_count >= ?
+                     OR play_rate_per_hour >= ? OR fast_until_ts > ?)
+            """
+            params += (min_pubdate, FAST_ONLINE_THRESHOLD, FAST_PLAY_RATE_THRESHOLD, now_ts)
         with self.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT bvid, pubdate, play_count, like_count, coin_count, reply_count,
-                       tags_synced_at, tid, tid_v2, zone_synced, stats_synced_at, stats_play_count,
-                       stats_backoff_until_ts, online_backoff_until_ts, cids_json,
-                       last_online_count, last_checked_at, hot_until_ts, fast_until_ts,
-                       zero_online_streak, play_rate_per_hour
-                FROM videos
-                WHERE uid = ?
-                """,
-                (uid,),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [
             {
                 "bvid": r["bvid"],
@@ -4228,9 +4317,17 @@ class Database:
         return [self._row_to_snapshot(r) for r in rows]
 
     def get_latest_two_snapshots(self, uid: str) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-        series = self._get_uid_snap_series(uid)
-        l0, l1 = series.latest_two
-        return (dict(l0) if l0 is not None else None, dict(l1) if l1 is not None else None)
+        clean_uid = str(uid or "").strip()
+        if not clean_uid:
+            return None, None
+        series = self._cached_snap_series(clean_uid, self.get_uid_snap_version(clean_uid))
+        if series is not None:
+            l0, l1 = series.latest_two
+            return (dict(l0) if l0 is not None else None, dict(l1) if l1 is not None else None)
+        # A status or post-crawl SSE update should never load months of history
+        # for an account whose chart isn't already resident.
+        latest = self.get_recent_snapshots(clean_uid, limit=2)
+        return (latest[0] if latest else None, latest[1] if len(latest) > 1 else None)
 
     def count_snapshots(self, uid: str) -> int:
         return len(self._get_uid_snap_series(uid).ts_arr)
@@ -4632,72 +4729,37 @@ class Database:
         if since_hours is not None and since_hours > 0:
             cutoff = int(time.time()) - since_hours * 3600
 
-        snap_params: list[Any] = [bvid]
-        pulse_params: list[Any] = [bvid]
-        snap_where = "WHERE bvid = ?"
-        pulse_where = "WHERE bvid = ?"
-        if cutoff is not None:
-            snap_where += " AND collected_at_ts >= ?"
-            pulse_where += " AND collected_at_ts >= ?"
-            snap_params.append(cutoff)
-            pulse_params.append(cutoff)
-
-        snap_sql = f"""
-            SELECT collected_at_ts, online_count, online_raw,
-                   play_count, like_count, snapshot_id
-            FROM video_online_snapshots
-            {snap_where}
-            ORDER BY collected_at_ts DESC, snapshot_id DESC
-        """
-        pulse_sql = f"""
-            SELECT collected_at_ts, online_count, online_raw,
-                   play_count, like_count, id
-            FROM video_pulse_snapshots
-            {pulse_where}
-            ORDER BY collected_at_ts DESC, id DESC
-        """
-        if limit is not None:
-            snap_sql += " LIMIT ?"
-            pulse_sql += " LIMIT ?"
-            snap_params.append(limit)
-            pulse_params.append(limit)
-
+        params = (bvid,) if cutoff is None else (bvid, cutoff)
+        where = "WHERE bvid = ?" + ("" if cutoff is None else " AND collected_at_ts >= ?")
+        # Merge the two covering-index cursors lazily. Read at most limit + 2
+        # rows in total, not limit from each source plus a third list of copies.
+        # Stable merge gives pulses priority on timestamp ties, as before.
         with self.read_connection() as conn:
-            cur = conn.cursor()
-            cur.row_factory = None
-            snap_rows = cur.execute(snap_sql, snap_params).fetchall()
-            pulse_rows = cur.execute(pulse_sql, pulse_params).fetchall()
-
-        # Two-pointer merge of pre-sorted descending streams:
-        # key = (collected_at_ts DESC, src_rank DESC [pulse=1, snap=0], sort_id DESC)
-        merged_desc: list[tuple[int, int, str, Optional[int], Optional[int]]] = []
-        i = 0
-        j = 0
-        n_snap = len(snap_rows)
-        n_pulse = len(pulse_rows)
-        cap = limit if limit is not None else (n_snap + n_pulse)
-
-        while (i < n_snap or j < n_pulse) and len(merged_desc) < cap:
-            if i < n_snap and j < n_pulse:
-                sr = snap_rows[i]
-                pr = pulse_rows[j]
-                s_ts = int(sr[0] or 0)
-                p_ts = int(pr[0] or 0)
-                # pulse has src_rank=1 > snap src_rank=0, so pulse wins timestamp ties
-                if p_ts >= s_ts:
-                    merged_desc.append((p_ts, pr[1], pr[2], pr[3], pr[4]))
-                    j += 1
-                else:
-                    merged_desc.append((s_ts, sr[1], sr[2], sr[3], sr[4]))
-                    i += 1
-            elif i < n_snap:
-                sr = snap_rows[i]
-                merged_desc.append((int(sr[0] or 0), sr[1], sr[2], sr[3], sr[4]))
-                i += 1
-            else:
-                pr = pulse_rows[j]
-                merged_desc.append((int(pr[0] or 0), pr[1], pr[2], pr[3], pr[4]))
-                j += 1
+            snaps = conn.cursor()
+            pulses = conn.cursor()
+            snaps.row_factory = pulses.row_factory = None
+            try:
+                snaps.execute(
+                    f"""
+                    SELECT COALESCE(collected_at_ts, 0), online_count, online_raw, play_count, like_count
+                    FROM video_online_snapshots {where}
+                    ORDER BY collected_at_ts DESC, snapshot_id DESC
+                    """,
+                    params,
+                )
+                pulses.execute(
+                    f"""
+                    SELECT collected_at_ts, online_count, online_raw, play_count, like_count
+                    FROM video_pulse_snapshots {where}
+                    ORDER BY collected_at_ts DESC, id DESC
+                    """,
+                    params,
+                )
+                rows = merge(pulses, snaps, key=itemgetter(0), reverse=True)
+                merged_desc = list(islice(rows, None if limit is None else max(0, limit)))
+            finally:
+                snaps.close()
+                pulses.close()
 
         raw_total = len(merged_desc)
         merged_desc.reverse()
@@ -4973,56 +5035,23 @@ class Database:
         pubdate: int,
         end_ts: int,
     ) -> list[tuple[int, Optional[int], int]]:
+        # Both branches are already ordered by their covering indexes. SQLite
+        # merges them, with the snapshot branch first for equal timestamps.
         cur = conn.cursor()
         cur.row_factory = None
-        s_rows = cur.execute(
+        return cur.execute(
             """
             SELECT collected_at_ts, play_count, online_count
             FROM video_online_snapshots
-            WHERE bvid = ? AND collected_at_ts >= ? AND collected_at_ts <= ?
-            ORDER BY collected_at_ts ASC
-            """,
-            (bvid, pubdate, end_ts),
-        ).fetchall()
-        p_rows = cur.execute(
-            """
+            WHERE bvid = ?1 AND collected_at_ts BETWEEN ?2 AND ?3
+            UNION ALL
             SELECT collected_at_ts, play_count, online_count
             FROM video_pulse_snapshots
-            WHERE bvid = ? AND collected_at_ts >= ? AND collected_at_ts <= ?
+            WHERE bvid = ?1 AND collected_at_ts BETWEEN ?2 AND ?3
             ORDER BY collected_at_ts ASC
             """,
             (bvid, pubdate, end_ts),
         ).fetchall()
-        merged: list[tuple[int, Optional[int], int]] = []
-        i = 0
-        j = 0
-        ns = len(s_rows)
-        np = len(p_rows)
-        while i < ns or j < np:
-            if i < ns and j < np:
-                sr = s_rows[i]
-                pr = p_rows[j]
-                s_ts = int(sr[0] or 0)
-                p_ts = int(pr[0] or 0)
-                if s_ts <= p_ts:
-                    if sr[0] is not None:
-                        merged.append((s_ts, sr[1], int(sr[2] or 0)))
-                    i += 1
-                else:
-                    if pr[0] is not None:
-                        merged.append((p_ts, pr[1], int(pr[2] or 0)))
-                    j += 1
-            elif i < ns:
-                sr = s_rows[i]
-                if sr[0] is not None:
-                    merged.append((int(sr[0]), sr[1], int(sr[2] or 0)))
-                i += 1
-            else:
-                pr = p_rows[j]
-                if pr[0] is not None:
-                    merged.append((int(pr[0]), pr[1], int(pr[2] or 0)))
-                j += 1
-        return merged
 
     @staticmethod
     def _eval_launch_profile_checkpoint(
@@ -5060,27 +5089,7 @@ class Database:
             return None, max_onl
 
         target_off = target_ts - pubdate
-        play_pts: list[list[int]] = profile.get("p") or []
-        pre: Optional[tuple[int, int]] = None
-        post: Optional[tuple[int, int]] = None
-        if play_pts:
-            lo, hi = 0, len(play_pts) - 1
-            pre_idx = -1
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                if play_pts[mid][0] <= target_off:
-                    pre_idx = mid
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            if pre_idx >= 0:
-                pre = (play_pts[pre_idx][0], int(play_pts[pre_idx][1]))
-                if play_pts[pre_idx][0] == target_off:
-                    post = pre
-                elif pre_idx + 1 < len(play_pts):
-                    post = (play_pts[pre_idx + 1][0], int(play_pts[pre_idx + 1][1]))
-            else:
-                post = (play_pts[0][0], int(play_pts[0][1]))
+        pre, post = _ProfilePlays.from_profile(profile).bounds(target_off)
 
         pre_ok = pre is not None and pre[0] >= 0 and (target_off - pre[0]) <= tolerance_sec
         post_ok = post is not None and (post[0] - target_off) <= tolerance_sec
@@ -5113,31 +5122,13 @@ class Database:
         now_ts: int,
     ) -> list[dict[str, Any]]:
         """Evaluate fixed curve checkpoints [6, 12, 24, 48, 72]h from a settled launch profile."""
-        raw_play: list[list[int]] = profile.get("p") or []
+        plays = _ProfilePlays.from_profile(profile)
         cp_onlines: dict[str, Optional[int]] = profile.get("c") or {}
-        if not raw_play:
+        if not plays.offsets:
             return []
 
-        play_pts: list[tuple[int, int]] = []
-        running_play = 0
-        for off, val in raw_play:
-            v = max(running_play, max(0, int(val)))
-            running_play = v
-            play_pts.append((int(off), v))
-
         def _interp(target_off: int, tol_sec: int) -> Optional[int]:
-            lo, hi = 0, len(play_pts) - 1
-            pre_idx = -1
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                if play_pts[mid][0] <= target_off:
-                    pre_idx = mid
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            post_idx = pre_idx + 1 if pre_idx + 1 < len(play_pts) else -1
-            pre = play_pts[pre_idx] if pre_idx >= 0 else None
-            post = play_pts[post_idx] if post_idx >= 0 else None
+            pre, post = plays.bounds(target_off, monotone=True)
             pre_ok = pre is not None and (target_off - pre[0]) <= tol_sec
             post_ok = post is not None and (post[0] - target_off) <= tol_sec
             if pre_ok and post_ok:
@@ -5200,16 +5191,17 @@ class Database:
                 WHERE bvid IN ({placeholders})
                 """,
                 chunk,
-            ).fetchall()
+            )
             for r_bvid, r_pub, r_json in rows:
                 if int(r_pub or 0) != expected_pub.get(r_bvid):
                     continue
                 try:
                     parsed = json.loads(r_json)
                     if isinstance(parsed, dict) and parsed.get("v") == 1:
+                        parsed["p"] = _ProfilePlays.from_profile(parsed)
                         result[r_bvid] = parsed
                         loaded_from_db.append((r_bvid, int(r_pub), parsed))
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     continue
 
         if loaded_from_db:
@@ -5239,9 +5231,13 @@ class Database:
             )
             for bvid, pubdate, prof in profiles
         ]
+        packed = [
+            (bvid, int(pubdate), {**prof, "p": _ProfilePlays.from_profile(prof)})
+            for bvid, pubdate, prof in profiles
+        ]
         with self._launch_profile_lock:
-            for bvid, pubdate, prof in profiles:
-                self._launch_profile_cache[bvid] = (int(pubdate), prof)
+            for bvid, pubdate, prof in packed:
+                self._launch_profile_cache[bvid] = (pubdate, prof)
                 self._launch_profile_cache.move_to_end(bvid)
             while len(self._launch_profile_cache) > LAUNCH_PROFILE_LRU_MAX:
                 self._launch_profile_cache.popitem(last=False)
@@ -6042,77 +6038,37 @@ class Database:
                 return {"deleted_snapshots": 0, "retention_days": 0}
 
             cutoff_ts = int(time.time()) - resolved_days * 86400
-            # O(1) oldest-row probe by PRIMARY KEY id avoids full-table HDD scans when nothing is expired.
-            oldest_acc = conn.execute(
-                "SELECT collected_at_ts FROM account_snapshots ORDER BY id ASC LIMIT 1"
-            ).fetchone()
-            has_expired_acc = (
-                oldest_acc is not None
-                and oldest_acc["collected_at_ts"] is not None
-                and int(oldest_acc["collected_at_ts"]) < cutoff_ts
-            )
-            if not has_expired_acc and oldest_acc is not None:
-                # Fallback check in case out-of-order timestamps were inserted in tests
-                has_expired_acc = (
-                    conn.execute(
-                        "SELECT 1 FROM account_snapshots WHERE collected_at_ts < ? LIMIT 1",
-                        (cutoff_ts,),
-                    ).fetchone()
-                    is not None
-                )
-            if has_expired_acc:
-                now_iso = datetime.now(timezone.utc).astimezone().isoformat()
-                for min_row in conn.execute(
-                    "SELECT uid, MIN(collected_at_ts) AS min_ts FROM account_snapshots GROUP BY uid"
-                ).fetchall():
-                    if min_row["min_ts"] is not None:
-                        self._record_monitoring_started_ts(
-                            conn, str(min_row["uid"]), int(min_row["min_ts"]), now_iso
-                        )
+            now_iso = datetime.now(timezone.utc).astimezone().isoformat()
+            for uid, oldest_ts in self._snapshot_origins(conn):
+                if oldest_ts >= cutoff_ts:
+                    continue
+                self._record_monitoring_started_ts(conn, uid, oldest_ts, now_iso)
+                # Both the deletion range and the two protected IDs use the
+                # existing UID/time index. Ties are resolved by the newest id.
                 cur = conn.execute(
                     """
                     DELETE FROM account_snapshots
-                    WHERE collected_at_ts < ?
+                    WHERE uid = ? AND collected_at_ts < ?
                       AND id NOT IN (
-                          SELECT id FROM (
-                              SELECT id,
-                                     ROW_NUMBER() OVER (
-                                         PARTITION BY uid ORDER BY collected_at_ts DESC, id DESC
-                                     ) AS rn
-                              FROM account_snapshots
-                          )
-                          WHERE rn <= 2
+                          SELECT id FROM account_snapshots WHERE uid = ?
+                          ORDER BY collected_at_ts DESC, id DESC LIMIT 2
                       )
                     """,
-                    (cutoff_ts,),
+                    (uid, cutoff_ts, uid),
                 )
-                deleted_count = max(0, int(cur.rowcount or 0))
+                deleted_count += max(0, cur.rowcount)
 
-            has_expired_pulse = (
-                conn.execute(
-                    "SELECT 1 FROM video_pulse_snapshots WHERE collected_at_ts < ? LIMIT 1",
-                    (cutoff_ts,),
-                ).fetchone()
-                is not None
+            p_cur = conn.execute(
+                "DELETE FROM video_pulse_snapshots WHERE collected_at_ts < ?",
+                (cutoff_ts,),
             )
-            if has_expired_pulse:
-                p_cur = conn.execute(
-                    "DELETE FROM video_pulse_snapshots WHERE collected_at_ts < ?",
-                    (cutoff_ts,),
-                )
-                deleted_pulse = max(0, int(p_cur.rowcount or 0))
+            deleted_pulse = max(0, p_cur.rowcount)
 
-            # Avoid unconditional full-DB ANALYZE (100+ MB HDD scan) on every startup / 6h tick.
-            # Run ANALYZE only when rows were actually pruned or sqlite_stat1 has never been populated.
-            has_stat = (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
-                ).fetchone()
-                is not None
-            )
-            if deleted_count > 0 or deleted_pulse > 0 or not has_stat:
-                conn.execute("ANALYZE;")
-            conn.execute("PRAGMA optimize;")
+            # This connection holds the writer lock. Keep automatic planner
+            # maintenance bounded even on older SQLite builds. Full ANALYZE
+            # is reserved for explicit optimize() calls.
+            conn.execute("PRAGMA analysis_limit=400")
+            conn.execute("PRAGMA optimize")
         if deleted_count > 0 or deleted_pulse > 0:
             self._mark_global_dirty()
         return {"deleted_snapshots": deleted_count, "retention_days": resolved_days}

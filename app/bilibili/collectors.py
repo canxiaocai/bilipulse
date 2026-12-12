@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.bilibili.client import BilibiliAPIError, BilibiliClient
-from app.database import Database
+from app.database import FAST_ONLINE_THRESHOLD, FAST_PLAY_RATE_THRESHOLD, Database
 from app.earnings import get_active_campaign_window, is_earnings_owner_uid
 from app.events import LiveEventBus
 
@@ -26,12 +26,10 @@ TIER_SLEEP = 3     # T3: dormant (zero_online_streak 2..5 or low trickle plays)
 TIER_FROZEN = 4    # T4: deep-frozen (>14d, zero_online_streak >= 6, near-zero plays)
 
 FAST_PULSE_INTERVAL_MINUTES = 2
-FAST_ONLINE_THRESHOLD = 3
 FAST_NEW_PUB_WINDOW_SEC = 24 * 3600
 ACTIVE_NEW_PUB_WINDOW_SEC = 72 * 3600
 WARM_NEW_PUB_WINDOW_SEC = 14 * 86400
 WARM_NEWEST_FLOOR = 5
-FAST_PLAY_RATE_THRESHOLD = 80.0
 ACTIVE_PLAY_RATE_THRESHOLD = 25.0
 WARM_PLAY_RATE_THRESHOLD = 5.0
 SLEEP_PLAY_RATE_THRESHOLD = 1.0
@@ -216,6 +214,15 @@ def _load_crawl_videos(db: Database, uid: str) -> list[dict[str, Any]]:
     return db.get_videos(uid)
 
 
+def _load_fast_pulse_videos(db: Database, uid: str, now_ts: float) -> list[dict[str, Any]]:
+    """Avoid loading cold video metadata during a pulse, retaining legacy DB support."""
+    if hasattr(db, "get_fast_pulse_videos"):
+        return db.get_fast_pulse_videos(
+            uid, now_ts=now_ts, new_pub_window_sec=FAST_NEW_PUB_WINDOW_SEC
+        )
+    return _load_crawl_videos(db, uid)
+
+
 def _allocate_round_robin(
     items_by_uid: list[tuple[str, list[Any]]],
     max_total: int,
@@ -372,12 +379,14 @@ def select_polled_videos(
     cold_batch_size: int = COLD_POLL_BATCH_SIZE,
     max_total: int = MAX_ONLINE_POLL_PER_ACCOUNT,
     force_active: bool = False,
+    tier_by_bvid: Optional[dict[str, int]] = None,
 ) -> tuple[list[dict[str, Any]], set[str], bool]:
     """Select due videos to poll for online viewers using 5-tier adaptive scheduling."""
     if not videos:
         return [], set(), False
 
-    tier_by_bvid, _ = summarize_video_tiers(videos, now_ts)
+    if tier_by_bvid is None:
+        tier_by_bvid, _ = summarize_video_tiers(videos, now_ts)
     priority_bvids = {
         v["bvid"]
         for v in videos
@@ -433,11 +442,14 @@ def select_fast_pulse_videos(
     now_ts: float,
     *,
     max_videos: int = FAST_PULSE_MAX_VIDEOS,
+    tier_by_bvid: Optional[dict[str, int]] = None,
 ) -> list[dict[str, Any]]:
     """Select due T0 (fast-tier) videos for the high-frequency 2-minute pulse."""
     if not videos or max_videos <= 0:
         return []
-    tier_by_bvid, _ = summarize_video_tiers(videos, now_ts)
+    if tier_by_bvid is None:
+        # The newest-video floor only affects T2 and below.
+        tier_by_bvid = {v["bvid"]: classify_video_tier(v, now_ts) for v in videos}
     due_fast = [
         v
         for v in videos
@@ -456,21 +468,8 @@ def select_fast_pulse_videos(
     return due_fast[:max_videos]
 
 
-def select_stats_refresh_bvids(
-    videos: list[dict[str, Any]],
-    hot_bvids: set[str],
-    now_ts: float,
-    quota: int = STATS_REFRESH_QUOTA,
-    *,
-    tiers_filter: Optional[set[int]] = None,
-    require_tags_window: Optional[tuple[int, int]] = None,
-) -> list[str]:
-    """Select up to `quota` BVids to refresh play/like/coin stats via /x/web-interface/view."""
-    if quota <= 0 or not videos:
-        return []
-
-    tier_by_bvid, _ = summarize_video_tiers(videos, now_ts)
-
+def _get_showcase_bvids(videos: list[dict[str, Any]]) -> set[str]:
+    """Rank videos only when an unsynced lower-tier candidate needs a priority decision."""
     top_online = {
         v["bvid"]
         for v in sorted(
@@ -487,7 +486,26 @@ def select_stats_refresh_bvids(
             reverse=True,
         )[:SHOWCASE_TOP_LIMIT]
     }
-    showcase_bvids = hot_bvids | top_online | top_plays
+    return top_online | top_plays
+
+
+def select_stats_refresh_bvids(
+    videos: list[dict[str, Any]],
+    hot_bvids: set[str],
+    now_ts: float,
+    quota: int = STATS_REFRESH_QUOTA,
+    *,
+    tiers_filter: Optional[set[int]] = None,
+    require_tags_window: Optional[tuple[int, int]] = None,
+    tier_by_bvid: Optional[dict[str, int]] = None,
+) -> list[str]:
+    """Select up to `quota` BVids to refresh play/like/coin stats via /x/web-interface/view."""
+    if quota <= 0 or not videos:
+        return []
+
+    if tier_by_bvid is None:
+        tier_by_bvid, _ = summarize_video_tiers(videos, now_ts)
+    showcase_bvids: Optional[set[str]] = None
 
     unsynced_priority: list[dict[str, Any]] = []
     unsynced_cold: list[dict[str, Any]] = []
@@ -504,7 +522,6 @@ def select_stats_refresh_bvids(
         if int(v.get("stats_backoff_until_ts") or 0) > now_ts:
             continue
 
-        in_showcase = bvid in showcase_bvids
         online_val = int(v.get("last_online_count") or 0)
         pubdate_val = int(v.get("pubdate") or 0)
         play_rate = float(v.get("play_rate_per_hour") or 0.0)
@@ -517,7 +534,12 @@ def select_stats_refresh_bvids(
         )
 
         if synced_ts is None or needs_zone_backfill or needs_tags_backfill:
-            if tier <= TIER_ACTIVE or in_showcase or needs_tags_backfill:
+            if tier <= TIER_ACTIVE or bvid in hot_bvids or needs_tags_backfill:
+                unsynced_priority.append(v)
+                continue
+            if showcase_bvids is None:
+                showcase_bvids = _get_showcase_bvids(videos)
+            if bvid in showcase_bvids:
                 unsynced_priority.append(v)
             else:
                 unsynced_cold.append(v)
@@ -1069,12 +1091,13 @@ class AllVideosOnlineCollector(BaseCollector):
             if is_earnings_owner_uid(ctx.uid)
             else None
         )
-        _, tier_counts = summarize_video_tiers(cached_videos, poll_now_ts)
+        tier_by_bvid, tier_counts = summarize_video_tiers(cached_videos, poll_now_ts)
         polled_videos, priority_bvids, is_tiered = select_polled_videos(
             cached_videos,
             poll_now_ts,
             base_interval_sec=base_interval_sec,
             force_active=ctx.force_sync_videos,
+            tier_by_bvid=tier_by_bvid,
         )
         stats_target_order = select_stats_refresh_bvids(
             cached_videos,
@@ -1082,6 +1105,7 @@ class AllVideosOnlineCollector(BaseCollector):
             poll_now_ts,
             quota=STATS_REFRESH_QUOTA,
             require_tags_window=tags_window,
+            tier_by_bvid=tier_by_bvid,
         )
 
         online_set = {v["bvid"] for v in polled_videos}
@@ -1496,6 +1520,11 @@ class CrawlService:
             return {"skipped": True, "reason": "已有采集任务正在进行中"}
 
         async with self._lock:
+            # Use one clock for both the SQL window and the due/priority checks.
+            now_ts = time.time()
+            online_budget = max(0, int(max_videos))
+            stats_budget = max(0, int(stats_quota))
+
             def _load_pulse_inputs() -> tuple[
                 list[dict[str, Any]], dict[str, str], dict[str, list[dict[str, Any]]]
             ]:
@@ -1505,8 +1534,9 @@ class CrawlService:
                         return [], {}, {}
                     all_settings = self.db.get_all_settings()
                     videos_map = {
-                        acc["uid"]: _load_crawl_videos(self.db, acc["uid"])
+                        acc["uid"]: _load_fast_pulse_videos(self.db, acc["uid"], now_ts)
                         for acc in enabled
+                        if online_budget or stats_budget
                     }
                     return enabled, all_settings, videos_map
 
@@ -1518,35 +1548,30 @@ class CrawlService:
                 0.05, int(settings.get("request_delay_ms", "200") or 200) / 1000.0
             )
             started = time.perf_counter()
-            now_ts = time.time()
 
             # Pre-scan due T0 videos across all enabled accounts and allocate fairly via round-robin
             # so active accounts lower in sort_order are never starved by earlier accounts.
-            online_budget = max(0, int(max_videos))
-            stats_budget = max(0, int(stats_quota))
             due_online_by_uid: list[tuple[str, list[dict[str, Any]]]] = []
+            stats_candidates_by_uid: list[tuple[str, list[str]]] = []
             for acc in accounts:
                 uid = acc["uid"]
                 cached_videos = videos_by_uid.get(uid) or []
                 if not cached_videos:
                     continue
+                # The newest-video floor cannot promote a video to T0. Checking the
+                # remaining candidates once also covers legacy DBs without SQL filtering.
+                tiers = {
+                    v["bvid"]: classify_video_tier(v, now_ts) for v in cached_videos
+                }
                 due_fast = select_fast_pulse_videos(
-                    cached_videos, now_ts, max_videos=online_budget
+                    cached_videos, now_ts, max_videos=online_budget, tier_by_bvid=tiers
                 )
                 if due_fast:
                     due_online_by_uid.append((uid, due_fast))
 
-            allocated_online = _allocate_round_robin(due_online_by_uid, online_budget)
-
-            stats_candidates_by_uid: list[tuple[str, list[str]]] = []
-            if stats_budget > 0:
-                for acc in accounts:
-                    uid = acc["uid"]
-                    cached_videos = videos_by_uid.get(uid) or []
-                    if not cached_videos:
-                        continue
-                    polled_videos = allocated_online.get(uid) or []
-                    fast_bvids = {v["bvid"] for v in polled_videos}
+                # Every T0 video already has priority, even if its online poll
+                # isn't due or it falls outside the independent online budget.
+                if stats_budget > 0:
                     uid_tags_window = (
                         get_active_campaign_window(int(now_ts))
                         if is_earnings_owner_uid(uid)
@@ -1554,14 +1579,16 @@ class CrawlService:
                     )
                     cand_stats = select_stats_refresh_bvids(
                         cached_videos,
-                        fast_bvids,
+                        set(),
                         now_ts,
                         quota=stats_budget,
                         tiers_filter={TIER_FAST},
                         require_tags_window=uid_tags_window,
+                        tier_by_bvid=tiers,
                     )
                     if cand_stats:
                         stats_candidates_by_uid.append((uid, cand_stats))
+            allocated_online = _allocate_round_robin(due_online_by_uid, online_budget)
             allocated_stats = _allocate_round_robin(stats_candidates_by_uid, stats_budget)
 
             accounts_touched = 0

@@ -5,7 +5,7 @@ import hashlib
 import json
 import threading
 import time
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Callable, NamedTuple, Optional
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
@@ -32,13 +32,19 @@ SNAPSHOTS_ALL_CACHE_TTL_SEC = 600.0
 VIDEOS_CACHE_MAX_ENTRIES = 48
 VIDEOS_CACHE_TTL_SEC = 180.0
 VIDEO_HISTORY_CACHE_MAX_ENTRIES = 256
+VIDEO_HISTORY_CACHE_MAX_BYTES = 12 * 1024 * 1024
 VIDEO_HISTORY_WINDOW_CACHE_TTL_SEC = 180.0
 VIDEO_HISTORY_ALL_CACHE_TTL_SEC = 600.0
 LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES = 192
+LAUNCH_BENCHMARK_CACHE_MAX_BYTES = 4 * 1024 * 1024
 LAUNCH_BENCHMARK_CACHE_TTL_SEC = 180.0
 LAUNCH_BENCHMARK_SAME_AGE_BUCKET_SEC = 180
 BATCH_MAX_UIDS = 24
 GZIP_MIN_SIZE = 512
+
+
+def _json_etag(raw: bytes) -> str:
+    return f'W/"{hashlib.blake2b(raw, digest_size=10).hexdigest()}"'
 
 
 def _serialize_json_bytes(payload: Any) -> tuple[bytes, str]:
@@ -47,8 +53,7 @@ def _serialize_json_bytes(payload: Any) -> tuple[bytes, str]:
         raw = payload.model_dump_json().encode("utf-8")
     else:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    etag = f'W/"{hashlib.blake2b(raw, digest_size=10).hexdigest()}"'
-    return raw, etag
+    return raw, _json_etag(raw)
 
 
 def _precompress_gzip(raw: bytes) -> Optional[bytes]:
@@ -137,14 +142,70 @@ def _get_named_cache(
         return cache, lock
 
 
-def _get_video_history_cache(request: Request) -> tuple[OrderedDict[Any, Any], threading.Lock]:
-    return _get_named_cache(request, "video_history_cache", "video_history_cache_lock")
+class _VideoJSONEntry(NamedTuple):
+    uid: str
+    stamp: Any
+    cached_at: float
+    body: bytes
+    etag: str
 
 
-def _get_launch_benchmark_cache(
-    request: Request,
-) -> tuple[OrderedDict[Any, Any], threading.Lock]:
-    return _get_named_cache(request, "launch_benchmark_cache", "launch_benchmark_cache_lock")
+class _VideoJSONCache:
+    """Bound both the number and total serialized size of variable-length video responses."""
+
+    def __init__(self, max_entries: int, max_bytes: int) -> None:
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[Any, _VideoJSONEntry] = OrderedDict()
+        self._body_bytes = 0
+        self._lock = threading.Lock()
+
+    def get(
+        self, key: Any, ttl: float, current_stamp: Callable[[str], Any]
+    ) -> Optional[tuple[bytes, str]]:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            if time.monotonic() - entry.cached_at >= ttl or entry.stamp != current_stamp(entry.uid):
+                self._body_bytes -= len(self._entries.pop(key).body)
+                return None
+            self._entries.move_to_end(key)
+            return entry.body, entry.etag
+
+    def put(self, key: Any, stamp: Any, body: bytes, etag: str, *, uid: str = "") -> None:
+        if len(body) > self._max_bytes:
+            return  # A one-off oversized response should not evict the entire working set.
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._body_bytes -= len(old.body)
+            self._entries[key] = _VideoJSONEntry(uid, stamp, time.monotonic(), body, etag)
+            self._body_bytes += len(body)
+            while len(self._entries) > self._max_entries or self._body_bytes > self._max_bytes:
+                _, evicted = self._entries.popitem(last=False)
+                self._body_bytes -= len(evicted.body)
+
+
+def _get_video_json_cache(
+    request: Request, attr: str, max_entries: int, max_bytes: int
+) -> _VideoJSONCache:
+    state = request.app.state
+    cache = getattr(state, attr, None)
+    if cache is None:
+        with _NAMED_CACHE_INIT_LOCK:
+            cache = getattr(state, attr, None)
+            if cache is None:
+                cache = _VideoJSONCache(max_entries, max_bytes)
+                setattr(state, attr, cache)
+    return cache
+
+
+def _get_launch_benchmark_cache(request: Request) -> _VideoJSONCache:
+    return _get_video_json_cache(
+        request, "launch_benchmark_cache", LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES,
+        LAUNCH_BENCHMARK_CACHE_MAX_BYTES,
+    )
 
 
 def _get_dashboard_cache(request: Request) -> tuple[OrderedDict[Any, Any], threading.Lock]:
@@ -306,6 +367,8 @@ def _load_dashboard_core_cached_sync(
             "top_videos": [],
         }
     else:
+        # Daily deltas load the compact series, including its latest two rows.
+        follower_daily = db.get_follower_daily_changes(active_uid)
         latest, prev = db.get_latest_two_snapshots(active_uid)
         follower_delta: Optional[int] = None
         online_delta: Optional[int] = None
@@ -321,7 +384,6 @@ def _load_dashboard_core_cached_sync(
             ):
                 online_delta = latest["online_viewers_total"] - prev["online_viewers_total"]
 
-        follower_daily = db.get_follower_daily_changes(active_uid)
         if max_points is not None:
             snapshots, snapshots_downsampled, _ = db.get_chart_snapshots(
                 active_uid,
@@ -910,12 +972,17 @@ async def get_videos(
         default=False,
         description="Return dashboard video fields only without parsing full cids arrays",
     ),
+    top_limit: Optional[int] = Query(
+        default=None, ge=1, le=5000,
+        description="Lightweight only: return the union of the top N online and play videos, plus total_videos",
+    ),
 ) -> Response:
     db = request.app.state.db
     rev_before = _current_revision(request)
     req_uid = uid.strip() if uid is not None else None
     cache, cache_lock = _get_videos_cache(request)
-    cache_key = (req_uid, bool(lightweight))
+    board_limit = top_limit if lightweight else None
+    cache_key = (req_uid, bool(lightweight), board_limit)
     now_mono = time.monotonic()
 
     with cache_lock:
@@ -934,18 +1001,18 @@ async def get_videos(
         with db.read_session():
             target_uid = db.resolve_dashboard_uid(req_uid)
             start_stamp = _uid_videos_resolved_stamp(db, req_uid, target_uid)
-            if not target_uid:
-                raw_bytes, gz_bytes, etag = _serialize_json_with_gzip({"uid": "", "videos": []})
-                return "", start_stamp, raw_bytes, gz_bytes, etag
+            payload: dict[str, Any] = {"uid": target_uid, "videos": []}
             if lightweight:
-                videos, _ = db.get_dashboard_videos(target_uid, top_limit=None)
-                raw_bytes, gz_bytes, etag = _serialize_json_with_gzip(
-                    {"uid": target_uid, "videos": videos}
+                videos, total = (
+                    db.get_dashboard_videos(target_uid, top_limit=board_limit)
+                    if target_uid else ([], 0)
                 )
-                return target_uid, start_stamp, raw_bytes, gz_bytes, etag
-            raw_bytes, gz_bytes, etag = _serialize_json_with_gzip(
-                {"uid": target_uid, "videos": db.get_videos(target_uid)}
-            )
+                payload["videos"] = videos
+                if board_limit is not None:
+                    payload["total_videos"] = total
+            elif target_uid:
+                payload["videos"] = db.get_videos(target_uid)
+            raw_bytes, gz_bytes, etag = _serialize_json_with_gzip(payload)
             return target_uid, start_stamp, raw_bytes, gz_bytes, etag
 
     target_uid, stamp, json_bytes, gzip_bytes, etag = await asyncio.to_thread(_load)
@@ -968,9 +1035,12 @@ def _load_video_history_cached_sync(
     hours: Optional[int],
     limit: Optional[int],
     max_points: Optional[int],
-) -> tuple[list[dict[str, Any]], bool, bytes, str]:
+) -> tuple[bytes, str]:
     db = request.app.state.db
-    cache, cache_lock = _get_video_history_cache(request)
+    cache = _get_video_json_cache(
+        request, "video_history_cache", VIDEO_HISTORY_CACHE_MAX_ENTRIES,
+        VIDEO_HISTORY_CACHE_MAX_BYTES,
+    )
 
     if hours is not None:
         effective_limit = limit if limit is not None else 20000
@@ -992,16 +1062,9 @@ def _load_video_history_cached_sync(
         if since_hours is not None
         else VIDEO_HISTORY_ALL_CACHE_TTL_SEC
     )
-    now_mono = time.monotonic()
-
-    with cache_lock:
-        entry = cache.get(cache_key)
-        if entry is not None:
-            cached_stamp, cached_at, cached_history, cached_downsampled, cached_bytes, cached_etag = entry
-            if cached_stamp == stamp and (now_mono - cached_at) < ttl_sec:
-                cache.move_to_end(cache_key)
-                return cached_history, cached_downsampled, cached_bytes, cached_etag
-            cache.pop(cache_key, None)
+    cached = cache.get(cache_key, ttl_sec, lambda _: stamp)
+    if cached is not None:
+        return cached
 
     if hasattr(db, "get_video_history_with_meta"):
         history, downsampled = db.get_video_history_with_meta(
@@ -1032,20 +1095,9 @@ def _load_video_history_cached_sync(
         hasattr(db, "get_video_uid_cached") and db.get_video_uid_cached(bvid) is not None
     )
     if end_stamp == stamp and known_video:
-        with cache_lock:
-            cache[cache_key] = (
-                stamp,
-                time.monotonic(),
-                history,
-                downsampled,
-                json_bytes,
-                etag,
-            )
-            cache.move_to_end(cache_key)
-            while len(cache) > VIDEO_HISTORY_CACHE_MAX_ENTRIES:
-                cache.popitem(last=False)
+        cache.put(cache_key, stamp, json_bytes, etag)
 
-    return history, downsampled, json_bytes, etag
+    return json_bytes, etag
 
 
 def _load_launch_benchmark_cached_sync(
@@ -1054,9 +1106,9 @@ def _load_launch_benchmark_cached_sync(
     *,
     hours: Optional[float],
     days: int,
-) -> Optional[tuple[dict[str, Any], bytes, str]]:
+) -> Optional[tuple[bytes, str]]:
     db = request.app.state.db
-    cache, cache_lock = _get_launch_benchmark_cache(request)
+    cache = _get_launch_benchmark_cache(request)
 
     normalized_hours = round(float(hours), 1) if hours is not None else None
     age_bucket = (
@@ -1065,21 +1117,12 @@ def _load_launch_benchmark_cached_sync(
         else 0
     )
     cache_key = (bvid, normalized_hours, days)
-    now_mono = time.monotonic()
-
-    with cache_lock:
-        entry = cache.get(cache_key)
-        if entry is not None:
-            cached_uid, cached_stamp, cached_at, cached_payload, cached_bytes, cached_etag = entry
-            current_stamp = (
-                _db_uid_version(db, cached_uid),
-                _db_bvid_version(db, bvid),
-                age_bucket,
-            )
-            if cached_stamp == current_stamp and (now_mono - cached_at) < LAUNCH_BENCHMARK_CACHE_TTL_SEC:
-                cache.move_to_end(cache_key)
-                return cached_payload, cached_bytes, cached_etag
-            cache.pop(cache_key, None)
+    cached = cache.get(
+        cache_key, LAUNCH_BENCHMARK_CACHE_TTL_SEC,
+        lambda uid: (_db_uid_version(db, uid), _db_bvid_version(db, bvid), age_bucket),
+    )
+    if cached is not None:
+        return cached
 
     known_uid = db.get_video_uid_cached(bvid) if hasattr(db, "get_video_uid_cached") else None
     pre_bvid_ver = _db_bvid_version(db, bvid)
@@ -1101,20 +1144,9 @@ def _load_launch_benchmark_cached_sync(
     )
     if post_bvid_ver == pre_bvid_ver and uid_unchanged:
         end_stamp = (post_uid_ver, post_bvid_ver, age_bucket)
-        with cache_lock:
-            cache[cache_key] = (
-                resolved_uid,
-                end_stamp,
-                time.monotonic(),
-                payload,
-                json_bytes,
-                etag,
-            )
-            cache.move_to_end(cache_key)
-            while len(cache) > LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES:
-                cache.popitem(last=False)
+        cache.put(cache_key, end_stamp, json_bytes, etag, uid=resolved_uid)
 
-    return payload, json_bytes, etag
+    return json_bytes, etag
 
 
 @router.get("/videos/{bvid}/history")
@@ -1132,14 +1164,13 @@ async def get_video_history(
 
     def _run() -> tuple[bytes, str]:
         with db.read_session():
-            _, _, json_bytes, etag = _load_video_history_cached_sync(
+            return _load_video_history_cached_sync(
                 request,
                 bvid,
                 hours=hours,
                 limit=limit,
                 max_points=max_points,
             )
-            return json_bytes, etag
 
     json_bytes, etag = await asyncio.to_thread(_run)
     return _make_cached_json_response(request, json_bytes, etag, revision=rev_before)
@@ -1163,14 +1194,14 @@ async def get_video_detail(
 
     def _run() -> tuple[bytes, str]:
         with db.read_session():
-            history, downsampled, _, _ = _load_video_history_cached_sync(
+            history_bytes, _ = _load_video_history_cached_sync(
                 request,
                 bvid,
                 hours=hours,
                 limit=None,
                 max_points=max_points,
             )
-            benchmark: Optional[dict[str, Any]] = None
+            benchmark_bytes = b"null"
             if include_benchmark:
                 bench_res = _load_launch_benchmark_cached_sync(
                     request,
@@ -1179,16 +1210,13 @@ async def get_video_detail(
                     days=days,
                 )
                 if bench_res is not None:
-                    benchmark = bench_res[0]
-            return _serialize_json_bytes(
-                {
-                    "bvid": bvid,
-                    "hours": hours,
-                    "history": history,
-                    "downsampled": downsampled,
-                    "benchmark": benchmark,
-                }
+                    benchmark_bytes = bench_res[0]
+            # Both fragments come from our compact JSON serializer. Extend the history
+            # object in one allocation without parsing or re-encoding its points.
+            raw = b"".join(
+                (memoryview(history_bytes)[:-1], b',"benchmark":', benchmark_bytes, b"}")
             )
+            return raw, _json_etag(raw)
 
     json_bytes, etag = await asyncio.to_thread(_run)
     return _make_cached_json_response(request, json_bytes, etag, revision=rev_before)
@@ -1217,10 +1245,7 @@ async def get_video_launch_benchmark(
 
     def _run() -> Optional[tuple[bytes, str]]:
         with db.read_session():
-            res = _load_launch_benchmark_cached_sync(request, bvid, hours=hours, days=days)
-            if res is None:
-                return None
-            return res[1], res[2]
+            return _load_launch_benchmark_cached_sync(request, bvid, hours=hours, days=days)
 
     loaded = await asyncio.to_thread(_run)
     if loaded is None:
@@ -1248,27 +1273,16 @@ async def get_video_launch_curve(
     """Return time-axis (0h..horizon) play growth curve vs same-account historical P25-P75 & hit bands."""
     db = request.app.state.db
     rev_before = _current_revision(request)
-    cache, cache_lock = _get_launch_benchmark_cache(request)
+    cache = _get_launch_benchmark_cache(request)
 
     age_bucket = int(time.time()) // LAUNCH_BENCHMARK_SAME_AGE_BUCKET_SEC
     cache_key = ("curve", bvid, horizon_hours, days)
-    now_mono = time.monotonic()
-
-    with cache_lock:
-        entry = cache.get(cache_key)
-        if entry is not None:
-            cached_uid, cached_stamp, cached_at, cached_bytes, cached_etag = entry
-            current_stamp = (
-                _db_uid_version(db, cached_uid),
-                _db_bvid_version(db, bvid),
-                age_bucket,
-            )
-            if cached_stamp == current_stamp and (now_mono - cached_at) < LAUNCH_BENCHMARK_CACHE_TTL_SEC:
-                cache.move_to_end(cache_key)
-                return _make_cached_json_response(
-                    request, cached_bytes, cached_etag, revision=rev_before
-                )
-            cache.pop(cache_key, None)
+    cached = cache.get(
+        cache_key, LAUNCH_BENCHMARK_CACHE_TTL_SEC,
+        lambda uid: (_db_uid_version(db, uid), _db_bvid_version(db, bvid), age_bucket),
+    )
+    if cached is not None:
+        return _make_cached_json_response(request, cached[0], cached[1], revision=rev_before)
 
     def _load() -> tuple[Optional[dict[str, Any]], Any, Any, Optional[int]]:
         with db.read_session():
@@ -1294,11 +1308,7 @@ async def get_video_launch_curve(
     )
     if post_bvid_ver == pre_bvid_ver and uid_unchanged:
         end_stamp = (post_uid_ver, post_bvid_ver, age_bucket)
-        with cache_lock:
-            cache[cache_key] = (resolved_uid, end_stamp, time.monotonic(), json_bytes, etag)
-            cache.move_to_end(cache_key)
-            while len(cache) > LAUNCH_BENCHMARK_CACHE_MAX_ENTRIES:
-                cache.popitem(last=False)
+        cache.put(cache_key, end_stamp, json_bytes, etag, uid=resolved_uid)
 
     return _make_cached_json_response(request, json_bytes, etag, revision=rev_before)
 

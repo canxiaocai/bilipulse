@@ -5,7 +5,6 @@
  */
 
 const BOOT_STORAGE_KEY = "bilipulse_boot_v1";
-const BOOT_ETAG_STORAGE_KEY = "bilipulse_boot_etag_v1";
 const BOOT_MAX_AGE_MS = 24 * 3600 * 1000;
 const IDB_NAME = "bilipulse_cache_v1";
 const IDB_VERSION = 1;
@@ -15,14 +14,15 @@ const ETAG_CACHE_MAX_ENTRIES = 160;
 
 let idbPromise = null;
 const etagMemoryCache = new Map();
+let dashboardValidators = new WeakMap();
 
 /* ---------- Synchronous Boot Snapshot (localStorage) ---------- */
 
-export function readBootSnapshot(expectedUid = "", expectedHours = 24) {
+export function readBootSnapshot(expectedUid = "", expectedHours = 24, snapshot = undefined) {
   try {
-    const raw = localStorage.getItem(BOOT_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
+    const parsed = snapshot === undefined
+      ? JSON.parse(localStorage.getItem(BOOT_STORAGE_KEY) || "null")
+      : snapshot;
     if (!parsed || typeof parsed !== "object" || !parsed.dashboard) return null;
     if (Date.now() - Number(parsed.savedAtMs || 0) > BOOT_MAX_AGE_MS) {
       return null;
@@ -44,40 +44,23 @@ export function readBootSnapshot(expectedUid = "", expectedHours = 24) {
   }
 }
 
-export function writeBootSnapshot(uid, dashboard, hours = 24) {
+export function writeBootSnapshot(uid, dashboard, hours = 24, accounts = dashboard?.accounts) {
   const cleanUid = String(uid || dashboard?.settings?.uid || "").trim();
   if (!cleanUid || !dashboard || typeof dashboard !== "object") return;
+  // The default request can return two disjoint top-50 boards. Never truncate a
+  // representation and then advertise its original ETag, or overwrite it with an expanded view.
+  if (Number(hours) !== 24 || dashboard.top_videos?.length > 100 || dashboard.snapshots?.length > 480) {
+    return;
+  }
   try {
-    // Keep localStorage payload lean (<120KB): cap top_videos to 60 and snapshots to 480
-    const compactVideos = Array.isArray(dashboard.top_videos)
-      ? dashboard.top_videos.slice(0, 60)
-      : [];
-    const compactSnaps = Array.isArray(dashboard.snapshots)
-      ? dashboard.snapshots.slice(-480)
-      : [];
-    const rawHours = Number(hours);
-    const normalizedHours = Number.isFinite(rawHours) && rawHours >= 0 ? Math.round(rawHours) : 24;
+    const validator = accounts === dashboard.accounts ? dashboardValidators.get(dashboard) : null;
     const payload = {
-      v: 1,
+      v: 2,
       uid: cleanUid,
-      hours: normalizedHours,
+      hours: 24,
       savedAtMs: Date.now(),
-      dashboard: {
-        settings: dashboard.settings || null,
-        scheduler: dashboard.scheduler || null,
-        admin_auth: dashboard.admin_auth || null,
-        latest: dashboard.latest ?? null,
-        previous: dashboard.previous ?? null,
-        follower_delta: dashboard.follower_delta ?? null,
-        online_delta: dashboard.online_delta ?? null,
-        follower_daily: dashboard.follower_daily || null,
-        total_snapshots: Number(dashboard.total_snapshots || 0),
-        total_videos: Number(dashboard.total_videos || compactVideos.length),
-        snapshots: compactSnaps,
-        snapshots_downsampled: Boolean(dashboard.snapshots_downsampled),
-        top_videos: compactVideos,
-        accounts: Array.isArray(dashboard.accounts) ? dashboard.accounts : [],
-      },
+      validator: validator || null,
+      dashboard: { ...dashboard, accounts: Array.isArray(accounts) ? accounts : [] },
     };
     localStorage.setItem(BOOT_STORAGE_KEY, JSON.stringify(payload));
   } catch {
@@ -88,29 +71,7 @@ export function writeBootSnapshot(uid, dashboard, hours = 24) {
 export function clearBootSnapshot() {
   try {
     localStorage.removeItem(BOOT_STORAGE_KEY);
-    localStorage.removeItem(BOOT_ETAG_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export function writeBootEtag(url, etag) {
-  const cleanUrl = String(url || "").trim();
-  const cleanEtag = String(etag || "").trim();
-  if (!cleanUrl || !cleanEtag) return;
-  try {
-    localStorage.setItem(
-      BOOT_ETAG_STORAGE_KEY,
-      JSON.stringify({ url: cleanUrl, etag: cleanEtag })
-    );
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export function clearBootEtag() {
-  try {
-    localStorage.removeItem(BOOT_ETAG_STORAGE_KEY);
+    localStorage.removeItem("bilipulse_boot_etag_v1"); // Legacy, unpaired validator
   } catch {
     // Ignore storage errors
   }
@@ -279,6 +240,9 @@ export function setCachedEtagEntry(url, etag, data) {
   if (!key || !cleanEtag) return;
   etagMemoryCache.delete(key);
   etagMemoryCache.set(key, { etag: cleanEtag, data });
+  if (key.startsWith("/api/dashboard?") && data && typeof data === "object") {
+    dashboardValidators.set(data, { url: key, etag: cleanEtag });
+  }
   while (etagMemoryCache.size > ETAG_CACHE_MAX_ENTRIES) {
     const oldest = etagMemoryCache.keys().next().value;
     if (oldest === undefined) break;
@@ -288,5 +252,5 @@ export function setCachedEtagEntry(url, etag, data) {
 
 export function clearCachedEtags() {
   etagMemoryCache.clear();
-  clearBootEtag();
+  dashboardValidators = new WeakMap();
 }
