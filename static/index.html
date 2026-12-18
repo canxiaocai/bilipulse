@@ -99,30 +99,36 @@
         };
       }
       if ("serviceWorker" in navigator && location.protocol !== "file:") {
+        const hadController = Boolean(navigator.serviceWorker.controller);
+        let swReloading = false;
         navigator.serviceWorker.addEventListener("controllerchange", () => {
-          if (!window.__biliAppBooted) {
+          if (swReloading) return;
+          if (hadController || !window.__biliAppBooted) {
             try {
-              if (!sessionStorage.getItem("bilipulse_sw_recover")) {
-                sessionStorage.setItem("bilipulse_sw_recover", "1");
+              const swKey = "bilipulse_sw_recover";
+              const lastTs = Number(sessionStorage.getItem(swKey) || 0);
+              if (Date.now() - lastTs > 15000) {
+                swReloading = true;
+                sessionStorage.setItem(swKey, String(Date.now()));
                 location.reload();
               }
             } catch {}
           }
         });
         window.addEventListener("load", () => {
-          navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+          navigator.serviceWorker.register("/sw.js", { scope: "/", updateViaCache: "none" }).catch(() => {});
         }, { once: true });
       }
     } catch {}
   </script>
   <title>B站账号实时监控</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' fill='%2307090E'/%3E%3Crect x='2.5' y='4.5' width='23' height='19' stroke='%2300E5FF' stroke-width='2'/%3E%3Cpolyline points='5.5,16 9,16 11.2,10.5 14,20 16.8,13 19,16 22.5,16' stroke='%23FF2A7A' stroke-width='2.2' stroke-linecap='square' stroke-linejoin='miter'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/tokens-layout.css?v=20261218a" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261218a" />
-  <link rel="modulepreload" href="/static/app.js?v=20261218a" />
-  <link rel="modulepreload" href="/static/cache-store.js?v=20261218a" />
-  <link rel="modulepreload" href="/static/charts.js?v=20261218a" />
-  <link rel="modulepreload" href="/static/motion.js?v=20261218a" />
+  <link rel="stylesheet" href="/static/tokens-layout.css?v=20261218b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261218b" />
+  <link rel="modulepreload" href="/static/app.js?v=20261218b" />
+  <link rel="modulepreload" href="/static/cache-store.js?v=20261218b" />
+  <link rel="modulepreload" href="/static/charts.js?v=20261218b" />
+  <link rel="modulepreload" href="/static/motion.js?v=20261218b" />
 </head>
 <body>
   <div class="studio-shell" id="studioShell">
@@ -1247,6 +1253,6 @@
   <!-- HUD Toast Notifications Stack -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261218a"></script>
+  <script type="module" src="/static/app.js?v=20261218b"></script>
 </body>
 </html>
