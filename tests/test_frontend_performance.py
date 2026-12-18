@@ -253,3 +253,64 @@ body = '<script id="bili-inline-bootstrap" type="application/json">{"uid":"42"}<
 await assert.rejects(install(), /public app shell/);
 assert.equal(records.size, 0);
 """)
+
+
+def test_launch_benchmark_chart_adapts_to_container_width_and_height():
+    run_node(r"""
+let roCallback = null;
+let rafQueue = [];
+const context = vm.createContext({
+  ResizeObserver: class {
+    constructor(cb) { roCallback = cb; }
+    observe() {}
+    disconnect() {}
+  },
+  requestAnimationFrame(cb) { rafQueue.push(cb); return rafQueue.length; },
+  cancelAnimationFrame() {},
+  matchMedia: () => ({ matches: false }),
+});
+const modules = new Map();
+function link(specifier) {
+  const file = specifier.split("?")[0];
+  if (!modules.has(file)) {
+    modules.set(file, new vm.SourceTextModule(source(file), { context, identifier: file }));
+  }
+  return modules.get(file);
+}
+const charts = link("./charts.js");
+await charts.link(link);
+await charts.evaluate();
+const { renderLaunchBenchmarkChart } = charts.namespace;
+
+const container = {
+  isConnected: true,
+  clientWidth: 780,
+  clientHeight: 540,
+  innerHTML: "",
+  getBoundingClientRect() { return { width: this.clientWidth, height: this.clientHeight }; },
+  querySelector() { return null; },
+};
+
+const payload = {
+  hours: 9.5,
+  thresholds: { hit_zone_min_play: 5200, hit_zone_min_online: 31 },
+  target: {
+    bvid: "BVtarget", title: "当前视频", is_target: true, tier: "target",
+    reached_checkpoint: true, age_hours: 9.5, checkpoint_actual_hours: 9.5,
+    checkpoint_play: 8400, checkpoint_max_online: 56, final_play: 8400, like_rate: 7.2,
+  },
+  peers: [
+    { bvid: "BV1", title: "爆款样例", tier: "hit", reached_checkpoint: true, checkpoint_play: 16000, checkpoint_max_online: 88, final_play: 130000, age_hours: 200 },
+  ],
+};
+
+renderLaunchBenchmarkChart(container, payload);
+assert.match(container.innerHTML, /viewBox="0 0 780 540"/, "SVG viewBox must fit both container width and height");
+assert.match(container.innerHTML, /width="100%" height="100%"/, "SVG must fill its canvas wrapper");
+
+// Height-only resize (e.g., insight rail height changes across checkpoints) must trigger a redraw
+container.clientHeight = 430;
+roCallback();
+while (rafQueue.length) rafQueue.shift()();
+assert.match(container.innerHTML, /viewBox="0 0 780 430"/, "ResizeObserver must redraw on container height changes");
+""")

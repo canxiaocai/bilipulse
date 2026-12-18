@@ -4,7 +4,7 @@
  * ResizeObserver crisp re-layout, linked crosshair sync, and sharp 0px / 45deg geometry.
  */
 
-import { prefersReducedMotion } from './motion.js?v=20261218b';
+import { prefersReducedMotion } from './motion.js?v=20261219a';
 
 /** @type {WeakMap<HTMLElement, object>} */
 const containerRegistry = new WeakMap();
@@ -2033,13 +2033,20 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
   const getSafeTierClass = (tier) =>
     Object.prototype.hasOwnProperty.call(tierColors, tier) ? tier : 'low';
 
-  const draw = () => {
+  const measureBox = () => {
     const rect = container.getBoundingClientRect();
-    const W = Math.max(320, Math.round(rect.width || 680));
-    const H = W < 460 ? 252 : W < 680 ? 296 : 336;
-    const pad = { l: viewMode === 'momentum' ? 54 : 52, r: 16, t: 12, b: 40 };
-    const cw = Math.max(120, W - pad.l - pad.r);
-    const ch = Math.max(100, H - pad.t - pad.b);
+    const rawW = Math.round(container.clientWidth || rect.width || 0);
+    const rawH = Math.round(container.clientHeight || rect.height || 0);
+    const W = Math.max(280, rawW > 0 ? rawW : 680);
+    const fallbackH = W < 460 ? 252 : W < 680 ? 296 : 360;
+    const H = Math.max(220, Math.min(760, rawH >= 180 ? rawH : fallbackH));
+    return { W, H, rawW, rawH };
+  };
+
+  const draw = () => {
+    const { W, H } = measureBox();
+    const pad = { l: viewMode === 'momentum' ? 62 : 58, r: 24, t: 18, b: 46 };
+    const ch = Math.max(110, H - pad.t - pad.b);
 
     let maxXRaw = isMultMomentumView ? 2 : 1000;
     let maxYRaw = isMultMomentumView ? 1.5 : isEarlyLikeView ? 5 : 10;
@@ -2047,23 +2054,6 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       if (item.xVal > maxXRaw) maxXRaw = item.xVal;
       if (item.yVal > maxYRaw) maxYRaw = item.yVal;
     }
-
-    const xAxis = buildTightAxis(maxXRaw, {
-      targetTicks: W < 440 ? 4 : W < 620 ? 5 : 6,
-      headroomRatio: 0.055,
-      minHeadroomRatio: Math.max(0.045, 16 / cw),
-      maxOvershootRatio: 1.12,
-      integerOnly: !isMultMomentumView,
-    });
-    const yAxis = buildTightAxis(maxYRaw, {
-      targetTicks: H < 270 ? 4 : 5,
-      headroomRatio: 0.09,
-      minHeadroomRatio: Math.max(0.075, 22 / ch),
-      maxOvershootRatio: 1.17,
-      integerOnly: viewMode === 'scale',
-    });
-    const mapX = (v) => pad.l + (safeNum(v) / xAxis.max) * cw;
-    const mapY = (v) => pad.t + ch - (safeNum(v) / yAxis.max) * ch;
 
     const fmtXTick = (v) => {
       if (isMultMomentumView) return v === 0 ? '0' : `${formatDecimalTick(v)}×`;
@@ -2083,6 +2073,39 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       if (isMultMomentumView) return `${Number(v).toFixed(2)}×`;
       return String(Math.round(Number(v || 0)));
     };
+
+    const yAxis = buildTightAxis(maxYRaw, {
+      targetTicks: H >= 480 ? 7 : H >= 380 ? 6 : H < 270 ? 4 : 5,
+      headroomRatio: 0.085,
+      minHeadroomRatio: Math.max(0.065, 22 / ch),
+      maxOvershootRatio: 1.17,
+      integerOnly: viewMode === 'scale',
+    });
+
+    // Reserve left margin dynamically so Y ticks & target pin never crowd the rotated Y-axis title
+    let maxYLabelW = 24;
+    for (const yv of yAxis.ticks) {
+      const tw = estimateSvgTextWidth(fmtYTick(yv), 10.5);
+      if (tw > maxYLabelW) maxYLabelW = tw;
+    }
+    const targetRawItem = validRawPoints.find((item) => item.raw?.is_target) || null;
+    if (targetRawItem) {
+      const tyPillW = Math.max(24, estimateSvgTextWidth(fmtYTarget(targetRawItem.yVal), 10) + 8);
+      if (tyPillW > maxYLabelW) maxYLabelW = tyPillW;
+    }
+    const yTitleX = 16;
+    pad.l = Math.max(pad.l, Math.min(92, Math.ceil(yTitleX + 12 + maxYLabelW + 10)));
+
+    const cw = Math.max(120, W - pad.l - pad.r);
+    const xAxis = buildTightAxis(maxXRaw, {
+      targetTicks: W < 440 ? 4 : W < 620 ? 5 : W < 820 ? 6 : 7,
+      headroomRatio: 0.055,
+      minHeadroomRatio: Math.max(0.045, 16 / cw),
+      maxOvershootRatio: 1.12,
+      integerOnly: !isMultMomentumView,
+    });
+    const mapX = (v) => pad.l + (safeNum(v) / xAxis.max) * cw;
+    const mapY = (v) => pad.t + ch - (safeNum(v) / yAxis.max) * ch;
 
     const plotted = validRawPoints.map(({ raw: p, xVal, yVal }, idx) => {
       const cleanPlay = safeNum(p.checkpoint_play);
@@ -2121,7 +2144,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       }
       const skipTickLabel = targetX != null && xv > 0 && Math.abs(xx - targetX) < 38;
       if (!skipTickLabel) {
-        gridMarkup += `<text x="${f2(xx)}" y="${H - pad.b + 15}" text-anchor="middle" class="bench-axis-text">${escapeText(fmtXTick(xv))}</text>`;
+        gridMarkup += `<text x="${f2(xx)}" y="${H - pad.b + 16}" text-anchor="middle" class="bench-axis-text">${escapeText(fmtXTick(xv))}</text>`;
       }
     }
     for (const yv of yAxis.ticks) {
@@ -2129,9 +2152,9 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       if (yv > 0) {
         gridMarkup += `<line x1="${pad.l}" y1="${f2(yy)}" x2="${W - pad.r}" y2="${f2(yy)}" stroke="var(--line-grid)" stroke-width="1" stroke-dasharray="2 3" />`;
       }
-      const skipTickLabel = targetY != null && yv > 0 && Math.abs(yy - targetY) < 17;
+      const skipTickLabel = targetY != null && yv > 0 && Math.abs(yy - targetY) < 19;
       if (!skipTickLabel) {
-        gridMarkup += `<text x="${pad.l - 7}" y="${f2(yy + 3.5)}" text-anchor="end" class="bench-axis-text">${escapeText(fmtYTick(yv))}</text>`;
+        gridMarkup += `<text x="${pad.l - 8}" y="${f2(yy + 3.5)}" text-anchor="end" class="bench-axis-text">${escapeText(fmtYTick(yv))}</text>`;
       }
     }
 
@@ -2164,18 +2187,18 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       const txRectX = Math.max(pad.l, Math.min(W - pad.r - txW, targetPlotted._cx - txW / 2));
       gridMarkup += `
         <g class="bench-axis-target-tick" pointer-events="none">
-          <rect x="${f2(txRectX)}" y="${f2(H - pad.b + 3)}" width="${f2(txW)}" height="15" fill="var(--sig-pink-dim)" stroke="var(--sig-pink)" stroke-width="0.9" />
-          <text x="${f2(txRectX + txW / 2)}" y="${f2(H - pad.b + 14)}" text-anchor="middle" class="bench-axis-target-text">${escapeText(txLbl)}</text>
+          <rect x="${f2(txRectX)}" y="${f2(H - pad.b + 4)}" width="${f2(txW)}" height="16" fill="var(--sig-pink-dim)" stroke="var(--sig-pink)" stroke-width="0.9" />
+          <text x="${f2(txRectX + txW / 2)}" y="${f2(H - pad.b + 15.5)}" text-anchor="middle" class="bench-axis-target-text">${escapeText(txLbl)}</text>
         </g>
       `;
 
       const tyLbl = fmtYTarget(targetPlotted._yVal);
       const tyW = Math.max(24, estimateSvgTextWidth(tyLbl, 10) + 8);
-      const tyRectY = Math.max(pad.t, Math.min(H - pad.b - 15, targetPlotted._cy - 7.5));
+      const tyRectY = Math.max(pad.t, Math.min(H - pad.b - 16, targetPlotted._cy - 8));
       gridMarkup += `
         <g class="bench-axis-target-tick" pointer-events="none">
-          <rect x="${f2(pad.l - tyW - 4)}" y="${f2(tyRectY)}" width="${f2(tyW)}" height="15" fill="var(--sig-pink-dim)" stroke="var(--sig-pink)" stroke-width="0.9" />
-          <text x="${f2(pad.l - tyW / 2 - 4)}" y="${f2(tyRectY + 11)}" text-anchor="middle" class="bench-axis-target-text">${escapeText(tyLbl)}</text>
+          <rect x="${f2(pad.l - tyW - 5)}" y="${f2(tyRectY)}" width="${f2(tyW)}" height="16" fill="var(--sig-pink-dim)" stroke="var(--sig-pink)" stroke-width="0.9" />
+          <text x="${f2(pad.l - tyW / 2 - 5)}" y="${f2(tyRectY + 11.5)}" text-anchor="middle" class="bench-axis-target-text">${escapeText(tyLbl)}</text>
         </g>
       `;
     }
@@ -2191,8 +2214,8 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       : isEarlyLikeView
         ? '首小时点赞率 (%)'
         : `${hoursLabel} 内最高在线`;
-    gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 5}" text-anchor="middle" class="bench-axis-title">${escapeText(xAxisTitle)}</text>`;
-    gridMarkup += `<text x="12" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 12 ${f2(pad.t + ch / 2)})" class="bench-axis-title">${escapeText(yAxisTitle)}</text>`;
+    gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 10}" text-anchor="middle" class="bench-axis-title">${escapeText(xAxisTitle)}</text>`;
+    gridMarkup += `<text x="${yTitleX}" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 ${yTitleX} ${f2(pad.t + ch / 2)})" class="bench-axis-title">${escapeText(yAxisTitle)}</text>`;
 
     // Hit threshold zone box with collision-aware badge placement
     const zoneMinX = isMultMomentumView ? hitZoneMinPlayMult : hitZoneMinPlay;
@@ -2517,7 +2540,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
 
     container.innerHTML = `
       <div class="bench-canvas-wrap">
-        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="${escapeText(svgAriaLabel)}">
+        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${escapeText(svgAriaLabel)}">
           <g class="bench-grid-layer">${gridMarkup}</g>
           <g class="bench-zone-layer">${zoneMarkup}</g>
           <g class="bench-crosshair-layer" style="display:none">
@@ -2702,7 +2725,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
   draw();
 
   if (typeof ResizeObserver === 'function') {
-    let lastW = Math.round(container.getBoundingClientRect().width || 0);
+    let { rawW: lastW, rawH: lastH } = measureBox();
     const regEntry = { ro: null, rafId: 0 };
     const ro = new ResizeObserver(() => {
       if (!container.isConnected) {
@@ -2718,9 +2741,14 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
           ro.disconnect();
           return;
         }
-        const nextW = Math.round(container.getBoundingClientRect().width || 0);
-        if (nextW > 0 && Math.abs(nextW - lastW) >= 2) {
-          lastW = nextW;
+        const next = measureBox();
+        if (
+          next.rawW > 0 &&
+          next.rawH > 0 &&
+          (Math.abs(next.rawW - lastW) >= 2 || Math.abs(next.rawH - lastH) >= 2)
+        ) {
+          lastW = next.rawW;
+          lastH = next.rawH;
           draw();
         }
       });
@@ -2812,11 +2840,19 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
   const getMedianAt = (hKey) =>
     Object.prototype.hasOwnProperty.call(medians, hKey) ? medians[hKey] : null;
 
-  const draw = () => {
+  const measureCurveBox = () => {
     const rect = container.getBoundingClientRect();
-    const W = Math.max(320, Math.round(rect.width || 680));
-    const H = W < 480 ? 260 : 296;
-    const pad = { l: 52, r: 24, t: 22, b: 38 };
+    const rawW = Math.round(container.clientWidth || rect.width || 0);
+    const rawH = Math.round(container.clientHeight || rect.height || 0);
+    const W = Math.max(280, rawW > 0 ? rawW : 680);
+    const fallbackH = W < 480 ? 260 : 320;
+    const H = Math.max(220, Math.min(760, rawH >= 180 ? rawH : fallbackH));
+    return { W, H, rawW, rawH };
+  };
+
+  const draw = () => {
+    const { W, H } = measureCurveBox();
+    const pad = { l: 58, r: 24, t: 22, b: 44 };
     const cw = Math.max(160, W - pad.l - pad.r);
     const ch = Math.max(110, H - pad.t - pad.b);
 
@@ -3078,7 +3114,7 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
 
     container.innerHTML = `
       <div class="bench-canvas-wrap">
-        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="发布后 6/12/24/48/72 小时播放量散点图">
+        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet" role="img" aria-label="发布后 6/12/24/48/72 小时播放量散点图">
           <g class="bench-grid-layer">${gridMarkup}</g>
           <g class="bench-median-layer">${medianMarkup}</g>
           <g class="bench-dots-layer">${peerDotsMarkup}</g>
@@ -3227,7 +3263,7 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
   draw();
 
   if (typeof ResizeObserver === 'function') {
-    let lastW = Math.round(container.getBoundingClientRect().width || 0);
+    let { rawW: lastW, rawH: lastH } = measureCurveBox();
     const regEntry = { ro: null, rafId: 0 };
     const ro = new ResizeObserver(() => {
       if (!container.isConnected) {
@@ -3243,9 +3279,14 @@ export function renderLaunchCurveChart(container, payload, options = {}) {
           ro.disconnect();
           return;
         }
-        const nextW = Math.round(container.getBoundingClientRect().width || 0);
-        if (nextW > 0 && Math.abs(nextW - lastW) >= 2) {
-          lastW = nextW;
+        const next = measureCurveBox();
+        if (
+          next.rawW > 0 &&
+          next.rawH > 0 &&
+          (Math.abs(next.rawW - lastW) >= 2 || Math.abs(next.rawH - lastH) >= 2)
+        ) {
+          lastW = next.rawW;
+          lastH = next.rawH;
           draw();
         }
       });

@@ -2890,12 +2890,19 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
 }
 
 .modal-benchmark-plot {
-  min-height: 268px;
-  padding: 6px 14px 8px;
+  height: auto;
+  min-height: 360px;
+  padding: 0;
   position: relative;
   flex: 1 1 auto;
   display: flex;
-  align-items: center;
+  align-items: stretch;
+  justify-content: center;
+}
+
+.bench-stage:has(.bench-insight-rail:empty) .modal-benchmark-plot {
+  height: clamp(320px, 42dvh, 440px);
+  min-height: 320px;
 }
 
 .bench-insight-rail {
@@ -3452,6 +3459,11 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .modal-benchmark-plot {
+    height: clamp(300px, 46vw, 400px);
+    min-height: 300px;
+  }
+
   .bench-insight-rail {
     border-left: 0;
     border-top: 1px solid var(--line-subtle);
@@ -3472,6 +3484,11 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
 }
 
 @container telemetry-modal (inline-size < 560px) {
+  .modal-benchmark-plot {
+    height: clamp(268px, 68vw, 330px);
+    min-height: 268px;
+  }
+
   .bench-insight-rail {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -3483,14 +3500,16 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
 }
 
 .bench-canvas-wrap {
-  position: relative;
+  position: absolute;
+  inset: 0;
   width: 100%;
+  height: 100%;
 }
 
 .bench-svg {
   display: block;
   width: 100%;
-  height: auto;
+  height: 100%;
   overflow: visible;
   user-select: none;
 }
