@@ -1,9 +1,11 @@
 from pathlib import Path
+import json
 import time
 
 from fastapi.testclient import TestClient
 
 from app.database import Database
+from app.launch_forecast import forecast_launch_72h, resolve_launch_stage
 from app.main import create_app
 
 
@@ -460,6 +462,420 @@ def test_scoped_cache_invalidation_and_read_pool(tmp_path: Path):
         assert hist_calls == 2
         assert bench_calls == 2
         assert r3.json()["history"][-1]["online_count"] == 42
+
+
+def _seed_rich_launch_db(db: Database, now_ts: int) -> str:
+    """Seed an account with multi-checkpoint (0.5h..72h) telemetry including likes & online series."""
+    uid = "888001"
+    db.create_account(uid, account_name="预测验证号", enabled=True, set_active=True)
+    mon_start = now_ts - 20 * 86400
+    with db.connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO account_snapshots (
+                uid, collected_at, collected_at_ts, follower_count, online_viewers_total,
+                video_count, videos_succeeded, status
+            ) VALUES (?, '2026-11-10T00:00:00+08:00', ?, 50000, 120, 6, 6, 'success')
+            """,
+            (uid, mon_start),
+        )
+        snap_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    # 4 mature peers (2 hits, 1 mid, 1 low) + 1 mature backtest video + 1 young 6h target + 1 baby 0.2h video + 1 legacy
+    vids = [
+        ("BV1richHit1", 101, "爆款A", now_ts - 10 * 86400, 220000, 22000, 80),
+        ("BV1richHit2", 102, "爆款B", now_ts - 9 * 86400, 165000, 15500, 70),
+        ("BV1richMid1", 103, "中热A", now_ts - 8 * 86400, 45000, 3200, 20),
+        ("BV1richLow1", 104, "普通A", now_ts - 7 * 86400, 12000, 700, 5),
+        ("BV1richMat", 105, "已成熟回测稿", now_ts - 5 * 86400, 115000, 10500, 40),
+        ("BV1richNew6", 106, "6h成长稿", now_ts - 6 * 3600, 16000, 1760, 72),
+        ("BV1richBaby", 107, "12分钟新稿", now_ts - int(0.2 * 3600), 420, 48, 18),
+        ("BV1richOld", 108, "监控前老稿", mon_start - 3 * 86400, 200000, 15000, 10),
+    ]
+    db.upsert_videos(
+        uid,
+        [
+            {
+                "bvid": b,
+                "aid": aid,
+                "title": t,
+                "pubdate": pub,
+                "duration": 120,
+                "play_count": p,
+                "like_count": lk,
+            }
+            for b, aid, t, pub, p, lk, _ in vids
+        ],
+    )
+
+    # Hour-level curves: (hour, play, online, like)
+    curves = {
+        "BV1richHit1": [
+            (0.5, 1200, 25, 132),
+            (1.0, 2600, 40, 260),
+            (2.0, 5800, 62, 612),
+            (3.0, 10500, 95, 1129),
+            (4.0, 16600, 130, 1800),
+            (6.0, 32000, 160, 3360),
+            (12.0, 78000, 120, 7800),
+            (24.0, 130000, 90, 12800),
+            (48.0, 162000, 50, 16000),
+            (72.0, 175000, 30, 17400),
+        ],
+        "BV1richHit2": [
+            (0.5, 1000, 22, 100),
+            (1.0, 2200, 36, 220),
+            (2.0, 4800, 54, 490),
+            (3.0, 8800, 80, 920),
+            (4.0, 14200, 105, 1480),
+            (6.0, 26000, 128, 2650),
+            (12.0, 62000, 96, 6100),
+            (24.0, 102000, 70, 9900),
+            (48.0, 126000, 38, 12000),
+            (72.0, 136000, 24, 12800),
+        ],
+        "BV1richMid1": [
+            (0.5, 900, 20, 72),
+            (1.0, 1800, 30, 144),
+            (2.0, 3100, 28, 230),
+            (3.0, 4600, 32, 330),
+            (4.0, 6300, 35, 440),
+            (6.0, 10200, 36, 700),
+            (12.0, 20500, 26, 1400),
+            (24.0, 32000, 18, 2200),
+            (48.0, 40000, 11, 2800),
+            (72.0, 44000, 8, 3100),
+        ],
+        "BV1richLow1": [
+            (0.5, 700, 16, 42),
+            (1.0, 1300, 22, 78),
+            (2.0, 1900, 15, 105),
+            (3.0, 2500, 12, 132),
+            (4.0, 3100, 10, 158),
+            (6.0, 4300, 9, 215),
+            (12.0, 6900, 6, 360),
+            (24.0, 9300, 4, 510),
+            (48.0, 11000, 3, 620),
+            (72.0, 11800, 2, 680),
+        ],
+        "BV1richMat": [
+            (0.5, 1100, 24, 115),
+            (1.0, 2400, 38, 240),
+            (2.0, 5200, 56, 540),
+            (3.0, 9400, 82, 990),
+            (4.0, 15000, 110, 1580),
+            (6.0, 28000, 135, 2900),
+            (12.0, 60000, 92, 5900),
+            (24.0, 96000, 64, 9200),
+            (48.0, 114000, 35, 10800),
+            (72.0, 122000, 20, 11300),
+        ],
+        # Exact MLR check on BV1richNew6:
+        # 0-1h: play=1000, like=100 -> lr1 = 0.10
+        # 1-4h: play=4000 (+3000), like=460 (+360) -> mlr(1-4h) = 0.12 -> retention = 1.20
+        "BV1richNew6": [
+            (0.5, 480, 15, 50),
+            (1.0, 1000, 24, 100),
+            (2.0, 2000, 30, 220),
+            (3.0, 3000, 40, 340),
+            (4.0, 4000, 48, 460),
+            (5.0, 10000, 64, 1100),
+            (6.0, 16000, 72, 1760),
+        ],
+        "BV1richBaby": [
+            (0.1, 180, 14, 20),
+            (0.2, 420, 18, 48),
+        ],
+    }
+    pub_map = {b: pub for b, _, _, pub, _, _, _ in vids}
+    with db.connection() as conn:
+        for bvid, pts in curves.items():
+            pub = pub_map[bvid]
+            for h, play, onl, lk in pts:
+                ts = pub + int(round(h * 3600))
+                conn.execute(
+                    """
+                    INSERT INTO video_online_snapshots (
+                        snapshot_id, bvid, collected_at_ts, online_count, online_raw, play_count, like_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (snap_id, bvid, ts, onl, str(onl + 1), play, lk),
+                )
+    return uid
+
+
+def test_launch_profile_v2_creation_v1_compat_and_upgrade(tmp_path: Path):
+    db = Database(db_path=tmp_path / "profile_v2.db")
+    now_ts = int(time.time())
+    _seed_rich_launch_db(db, now_ts)
+
+    pub = now_ts - 10 * 86400
+    # 1. 3-tuple compatibility: produces v:2 first key, raw JSON-serializable lists, empty l, non-empty os
+    raw_3 = db._build_launch_profile_from_series(
+        pub,
+        [(pub + 3600, 1000, 20), (pub + 7200, 2500, 35), (pub + 10800, 2500, 36)],
+    )
+    assert list(raw_3.keys())[0] == "v"
+    assert raw_3["v"] == 2
+    assert raw_3["l"] == []
+    assert len(raw_3["os"]) >= 2
+    assert json.loads(json.dumps(raw_3, separators=(",", ":"))) == raw_3
+
+    # 2. 4-tuple creation: compresses l with flat-run rule and samples os cleanly
+    raw_4 = db._build_launch_profile_from_series(
+        pub,
+        [
+            (pub + 3600, 1000, 20, 100),
+            (pub + 3900, 1000, 20, 100),
+            (pub + 4200, 1000, 20, 100),
+            (pub + 4500, 1200, 30, 125),
+        ],
+    )
+    assert raw_4["v"] == 2
+    assert raw_4["p"] == [[3600, 1000], [4200, 1000], [4500, 1200]]
+    assert raw_4["l"] == [[3600, 100], [4200, 100], [4500, 125]]
+    assert raw_4["os"][0] == [3600, 20]
+    assert raw_4["os"][-1] == [4500, 30]
+
+    # 3. Insert legacy v1 profile for BV1richHit1 and verify live HTTP/DB read does NOT rewrite it
+    v1_payload = {
+        "v": 1,
+        "o": [[3600, 40], [10800, 95], [21600, 160]],
+        "p": [[3600, 2600], [10800, 10500], [21600, 32000], [86400, 130000], [259200, 175000]],
+        "c": {"6": 160, "12": 120, "24": 90, "48": 50, "72": 30},
+    }
+    with db.connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO video_launch_profiles (bvid, pubdate, horizon_hours, profile_json, updated_at_ts)
+            VALUES (?, ?, 72, ?, ?)
+            """,
+            ("BV1richHit1", pub, json.dumps(v1_payload, separators=(",", ":")), now_ts - 100),
+        )
+
+    res = db.get_video_launch_benchmark("BV1richNew6", hours=6.0, now_ts=now_ts)
+    assert res is not None
+    hit1_peer = next(p for p in res["peers"] if p["bvid"] == "BV1richHit1")
+    assert hit1_peer["checkpoint_play"] == 32000
+    assert hit1_peer["checkpoint_like"] is None
+    assert hit1_peer["checkpoint_like_rate"] is None
+    assert hit1_peer["cur_online"] == 160  # fallback from v1 "c" map at 6h
+
+    # Verify v1 row in SQLite was NOT synchronously rewritten during live read
+    with db.read_connection() as conn:
+        stored_json = conn.execute(
+            "SELECT profile_json FROM video_launch_profiles WHERE bvid = 'BV1richHit1'"
+        ).fetchone()[0]
+    assert stored_json.startswith('{"v":1,')
+
+    # 4. warm_launch_profiles_batch upgrades v1 -> v2 and returns 0 on second pass
+    upgraded = db.warm_launch_profiles_batch(batch_size=20, peer_days=90, now_ts=now_ts)
+    assert upgraded >= 1
+    with db.read_connection() as conn:
+        upgraded_json = conn.execute(
+            "SELECT profile_json FROM video_launch_profiles WHERE bvid = 'BV1richHit1'"
+        ).fetchone()[0]
+    assert upgraded_json.startswith('{"v":2,')
+    assert db.warm_launch_profiles_batch(batch_size=20, peer_days=90, now_ts=now_ts) == 0
+    db.close()
+
+
+def test_launch_benchmark_momentum_mlr_and_hit_zone_thresholds(tmp_path: Path):
+    db = Database(db_path=tmp_path / "momentum.db")
+    now_ts = int(time.time())
+    _seed_rich_launch_db(db, now_ts)
+
+    # 1h checkpoint: baseline metrics populated, post-1h multipliers & MLR are None
+    res_1h = db.get_video_launch_benchmark("BV1richNew6", hours=1.0, now_ts=now_ts)
+    assert res_1h is not None
+    assert res_1h["stage"]["code"] == "gate1_probe"
+    t1 = res_1h["target"]
+    assert t1["checkpoint_play"] == 1000
+    assert t1["play_1h"] == 1000
+    assert t1["max_online_1h"] == 24
+    assert t1["checkpoint_like"] == 100
+    assert t1["checkpoint_like_rate"] == 10.0
+    assert t1["play_mult_vs_1h"] is None
+    assert t1["online_mult_vs_1h"] is None
+    assert t1["mlr_1_4h_retention"] is None
+
+    # 3h checkpoint: momentum ratios and 1-3h marginal like-rate retention
+    res_3h = db.get_video_launch_benchmark("BV1richNew6", hours=3.0, now_ts=now_ts)
+    assert res_3h is not None
+    assert res_3h["stage"]["code"] == "gate2_push"
+    t3 = res_3h["target"]
+    assert t3["checkpoint_play"] == 3000
+    assert t3["play_1h"] == 1000
+    assert t3["max_online_1h"] == 24
+    assert t3["cur_online"] == 40
+    assert t3["play_mult_vs_1h"] == 3.0
+    assert t3["online_mult_vs_1h"] == round(40 / 24, 2)
+    assert t3["recent_vel_per_hour"] == 1000.0
+    assert t3["vel_retention_vs_1h"] == 1.0
+    # 0-1h lr = 100/1000 = 0.10; 1-3h mlr = (340-100)/(3000-1000) = 0.12 => retention 1.2
+    assert t3["mlr_1_4h_retention"] == 1.2
+
+    # 6h checkpoint: 1-4h retention locked to [1h..4h] window + momentum hit-zone thresholds
+    res_6h = db.get_video_launch_benchmark("BV1richNew6", hours=6.0, now_ts=now_ts)
+    assert res_6h is not None
+    t6 = res_6h["target"]
+    assert t6["play_mult_vs_1h"] == 16.0
+    assert t6["online_mult_vs_1h"] == 3.0
+    assert t6["mlr_1_4h_retention"] == 1.2
+    assert t6["recent_vel_per_hour"] == 6000.0
+    assert res_6h["thresholds"]["hit_zone_min_play_mult"] is not None
+    assert res_6h["thresholds"]["hit_zone_min_online_mult"] is not None
+    assert res_6h["thresholds"]["hit_zone_min_like_rate"] is not None
+    db.close()
+
+
+def test_stage_and_forecast_invariants_across_all_horizons_and_edge_cases(tmp_path: Path):
+    # 1. Stage boundary verification
+    assert resolve_launch_stage(0.5)["code"] == "private_base"
+    assert resolve_launch_stage(0.9)["code"] == "private_base"
+    assert resolve_launch_stage(1.0)["code"] == "gate1_probe"
+    assert resolve_launch_stage(2.9)["code"] == "gate1_probe"
+    assert resolve_launch_stage(3.0)["code"] == "gate2_push"
+    assert resolve_launch_stage(7.9)["code"] == "gate2_push"
+    assert resolve_launch_stage(8.0)["code"] == "gate3_breakout"
+    assert resolve_launch_stage(23.9)["code"] == "gate3_breakout"
+    assert resolve_launch_stage(24.0)["code"] == "settled"
+    assert resolve_launch_stage(72.0)["code"] == "settled"
+
+    db = Database(db_path=tmp_path / "forecast_inv.db")
+    now_ts = int(time.time())
+    _seed_rich_launch_db(db, now_ts)
+
+    # 2. Mature video across all stages: backtest for <72h, settled exact readout at 72h
+    for h in (0.5, 1.0, 3.0, 6.0, 24.0, 72.0):
+        res = db.get_video_launch_benchmark("BV1richMat", hours=h, now_ts=now_ts)
+        assert res is not None
+        fc = res["forecast"]
+        assert fc is not None
+        cp_play = res["target"]["checkpoint_play"]
+        assert fc["pred_p25"] >= cp_play
+        assert fc["pred_p25"] <= fc["pred_p50"] <= fc["pred_p75"]
+        assert 0.0 <= fc["hit_probability"] <= 100.0
+        assert fc["hit_play_threshold"] == res["thresholds"]["hit_play"]
+        assert fc["confidence_level"] in ("low", "medium", "high", "very_high")
+        assert 2 <= len(fc["signals"]) <= 4
+        if h < 72.0:
+            assert fc["is_backtest"] is True
+            assert fc["is_settled"] is False
+            assert fc["actual_final_play"] == res["target"]["final_play"]
+            assert fc["peer_train_count"] == 4
+        else:
+            assert fc["is_settled"] is True
+            assert fc["is_backtest"] is False
+            expected_settled = max(cp_play, res["target"]["final_play"])
+            assert fc["pred_p25"] == fc["pred_p50"] == fc["pred_p75"] == expected_settled
+            assert fc["confidence_score"] == 100
+            assert fc["confidence_level"] == "very_high"
+            assert fc["confidence_label"] == "已满72h结算"
+            assert fc["hit_probability"] == (100.0 if expected_settled >= fc["hit_play_threshold"] else 0.0)
+
+    # 3. Unreached-checkpoint protection: 6h video viewing 24h preset keeps scatter at 24h
+    #    while stage & forecast evaluate honestly at h_eval = 6.0h!
+    res_unreached = db.get_video_launch_benchmark("BV1richNew6", hours=24.0, now_ts=now_ts)
+    assert res_unreached is not None
+    assert res_unreached["hours"] == 24.0
+    assert res_unreached["target_reached_checkpoint"] is False
+    peer_hit1_24 = next(p for p in res_unreached["peers"] if p["bvid"] == "BV1richHit1")
+    assert peer_hit1_24["checkpoint_play"] == 130000  # scatter stays at 24h preset
+    assert res_unreached["stage"]["eval_hours"] == 6.0
+    assert res_unreached["stage"]["code"] == "gate2_push"
+    fc_u = res_unreached["forecast"]
+    assert fc_u is not None
+    assert fc_u["eval_hours"] == 6.0
+    assert fc_u["is_backtest"] is False
+    assert fc_u["is_settled"] is False
+    assert fc_u["pred_p25"] >= res_unreached["target"]["checkpoint_play"]
+    assert fc_u["pred_p25"] <= fc_u["pred_p50"] <= fc_u["pred_p75"]
+    # Compare with direct 6h request: forecast must match since h_eval is 6.0h in both!
+    res_6h = db.get_video_launch_benchmark("BV1richNew6", hours=6.0, now_ts=now_ts)
+    assert res_6h is not None and res_6h["forecast"] is not None
+    assert fc_u["pred_p50"] == res_6h["forecast"]["pred_p50"]
+    assert fc_u["hit_probability"] == res_6h["forecast"]["hit_probability"]
+
+    # 4. Very young video (<0.5h): clamps eval_hours=0.5 and caps confidence <= 30 ("low")
+    res_baby = db.get_video_launch_benchmark("BV1richBaby", hours=None, now_ts=now_ts)
+    assert res_baby is not None
+    assert res_baby["stage"]["code"] == "private_base"
+    fc_baby = res_baby["forecast"]
+    assert fc_baby is not None
+    assert fc_baby["eval_hours"] == 0.5
+    assert fc_baby["confidence_score"] <= 30
+    assert fc_baby["confidence_level"] == "low"
+    assert fc_baby["confidence_label"] == "早期参考"
+
+    # 5. Legacy pre-monitoring video: target=None => forecast=None, stage still valid
+    res_old = db.get_video_launch_benchmark("BV1richOld", hours=None, now_ts=now_ts)
+    assert res_old is not None
+    assert res_old["target"] is None
+    assert res_old["forecast"] is None
+    assert res_old["stage"]["code"] == "settled"
+    db.close()
+
+
+def test_forecast_engine_direct_edge_cases():
+    base_feat = {
+        "pubdate": 1764000000,
+        "play_h": 8000,
+        "max_online_h": 65,
+        "cur_online_h": 50,
+        "recent_vel_h": 1800.0,
+        "play_1h": 2000,
+        "max_online_1h": 35,
+        "like_h": None,
+        "like_1h": None,
+        "mlr_1_4h_retention": None,
+    }
+    # 1. Cold-start (0 peers) + missing likes => no ZeroDivisionError, like signals suppressed
+    fc_cold = forecast_launch_72h(
+        base_feat,
+        [],
+        eval_hours=4.0,
+        hit_play=50000,
+        target_age_hours=4.0,
+        actual_final_play=8000,
+    )
+    assert fc_cold["peer_train_count"] == 0
+    assert fc_cold["pred_p25"] >= 8000
+    assert fc_cold["pred_p25"] <= fc_cold["pred_p50"] <= fc_cold["pred_p75"]
+    assert 0.0 <= fc_cold["hit_probability"] <= 100.0
+    sig_keys = {s["key"] for s in fc_cold["signals"]}
+    assert "like_rate" not in sig_keys
+    assert "mlr_retention" not in sig_keys
+
+    # 2. Small-peer shrinkage (1 and 2 peers)
+    peer1 = {**base_feat, "play_h": 6000, "play_72h": 48000}
+    peer2 = {**base_feat, "play_h": 12000, "play_72h": 110000}
+    for peers in ([peer1], [peer1, peer2]):
+        fc_small = forecast_launch_72h(
+            base_feat,
+            peers,
+            eval_hours=4.0,
+            hit_play=50000,
+            target_age_hours=4.0,
+            actual_final_play=8000,
+        )
+        assert fc_small["peer_train_count"] == len(peers)
+        assert fc_small["pred_p25"] >= 8000
+        assert fc_small["pred_p25"] <= fc_small["pred_p50"] <= fc_small["pred_p75"]
+        assert 0.0 <= fc_small["hit_probability"] <= 100.0
+
+    # 3. Already >= hit_play => exact hit_probability == 100.0
+    fc_already_hit = forecast_launch_72h(
+        {**base_feat, "play_h": 60000},
+        [peer1, peer2],
+        eval_hours=6.0,
+        hit_play=50000,
+        target_age_hours=6.0,
+        actual_final_play=60000,
+    )
+    assert fc_already_hit["hit_probability"] == 100.0
+    assert fc_already_hit["pred_p25"] >= 60000
+
 
 
 

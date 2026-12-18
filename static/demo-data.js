@@ -1295,12 +1295,18 @@ export function getDemoVideoLaunchBenchmark(stateOrDataset, bvid, hours = null) 
         ? "same_age"
         : "preset";
 
-  // Synthetic early-curve ratio as a smooth function of hours
-  const ratioForHour = (h, seed) => {
-    const base = Math.min(0.92, Math.pow(Math.max(0.5, h) / 72, 0.62));
-    const jitter = 0.8 + ((seed % 41) / 40) * 0.4;
-    return Math.min(0.95, Math.max(0.03, base * jitter));
+  // Synthetic early-curve ratio as a smooth function of hours (hits scale steeper after 1h)
+  const ratioForHour = (h, seed, heatBias = 1) => {
+    const exp = Math.max(0.48, Math.min(0.74, 0.62 + (heatBias - 1) * 0.25));
+    const base = Math.min(0.94, Math.pow(Math.max(0.4, h) / 72, exp));
+    const jitter = 0.84 + ((seed % 37) / 36) * 0.32;
+    return Math.min(0.96, Math.max(0.025, base * jitter));
   };
+
+  const allFinalPlays = videos.map((v) => Math.max(500, Number(v.play_count || 10000))).sort((a, b) => a - b);
+  const medianFinalPlay = allFinalPlays.length
+    ? allFinalPlays[Math.floor(allFinalPlays.length / 2)]
+    : 20000;
 
   const makeEntry = (v, idx, isTarget) => {
     const finalPlay = Math.max(500, Number(v.play_count || 10000));
@@ -1311,14 +1317,45 @@ export function getDemoVideoLaunchBenchmark(stateOrDataset, bvid, hours = null) 
     const seed = String(v.bvid || idx)
       .split("")
       .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-    const cpPlay = isTarget && !reached
-      ? Math.round(finalPlay * ratioForHour(effH, seed))
-      : Math.round(finalPlay * ratioForHour(resolvedHours, seed));
-    const maxOnl = Math.max(
-      2,
-      Math.round((Number(v.last_online_count || 12) * 1.45) * Math.min(1.6, Math.pow(effH / 8, 0.28)))
-    );
+    const heatBias = Math.max(0.75, Math.min(1.35, Math.pow(finalPlay / Math.max(1000, medianFinalPlay), 0.22)));
+    const targetH = isTarget && !reached ? effH : resolvedHours;
+
+    const play1h = Math.max(80, Math.round(finalPlay * ratioForHour(1, seed, heatBias)));
+    const cpPlay =
+      targetH <= 1.05
+        ? Math.max(40, Math.round(play1h * Math.max(0.45, targetH)))
+        : Math.max(play1h, Math.round(finalPlay * ratioForHour(targetH, seed, heatBias)));
+
+    const baseOnline1h = Math.max(2, Math.round(Number(v.last_online_count || 12) * (1.05 + ((seed % 19) / 100))));
+    const onlineGrowthFactor =
+      targetH <= 1.05
+        ? Math.max(0.7, targetH)
+        : Math.max(0.62, Math.min(2.6, (0.76 + (heatBias - 0.75) * 1.45) * Math.pow(Math.min(targetH, 24) / 3, 0.22)));
+    const maxOnl = Math.max(2, Math.round(baseOnline1h * Math.max(1, onlineGrowthFactor)));
+    const curOnl = Math.max(1, Math.round(maxOnl * (0.68 + ((seed % 23) / 100))));
+
     const likeCnt = Number(v.like_count || Math.round(finalPlay * 0.065));
+    const finalLikeRate = finalPlay > 0 ? (likeCnt * 100) / finalPlay : 6.0;
+    // Early private-base like rate is higher, then gradually dilutes in public pool unless strong retention
+    const earlyLikeBoost = 1.24 - Math.min(0.24, Math.log1p(targetH) * 0.055);
+    const cpLikeRate = Number(Math.max(2.1, Math.min(24.0, finalLikeRate * earlyLikeBoost)).toFixed(2));
+    const cpLike = Math.max(1, Math.round((cpPlay * cpLikeRate) / 100));
+
+    const playMultVs1h = effH >= 1.1 ? Number((cpPlay / Math.max(1, play1h)).toFixed(2)) : null;
+    const onlineMultVs1h = effH >= 1.1 ? Number((maxOnl / Math.max(1, baseOnline1h)).toFixed(2)) : null;
+    const prevPlay = Math.max(0, Math.round(finalPlay * ratioForHour(Math.max(0.3, targetH - 1), seed, heatBias)));
+    const recentVel = Math.max(10, Math.round(targetH <= 1 ? cpPlay / Math.max(0.5, targetH) : Math.max(10, cpPlay - prevPlay)));
+    const velRetVs1h = effH >= 1.1 ? Number((recentVel / Math.max(1, play1h)).toFixed(2)) : null;
+    const mlrRetention =
+      effH >= 2.0
+        ? Number(
+            Math.max(
+              0.52,
+              Math.min(1.22, 0.72 + (heatBias - 0.75) * 0.62 + (((seed % 17) - 8) / 100))
+            ).toFixed(2)
+          )
+        : null;
+
     return {
       bvid: v.bvid,
       title: v.title || v.bvid,
@@ -1328,6 +1365,16 @@ export function getDemoVideoLaunchBenchmark(stateOrDataset, bvid, hours = null) 
       checkpoint_play: cpPlay,
       checkpoint_max_online: maxOnl,
       checkpoint_actual_hours: effH,
+      play_1h: play1h,
+      max_online_1h: baseOnline1h,
+      cur_online: curOnl,
+      checkpoint_like: cpLike,
+      checkpoint_like_rate: cpLikeRate,
+      play_mult_vs_1h: playMultVs1h,
+      online_mult_vs_1h: onlineMultVs1h,
+      recent_vel_per_hour: recentVel,
+      vel_retention_vs_1h: velRetVs1h,
+      mlr_1_4h_retention: mlrRetention,
       final_play: finalPlay,
       play_count_7d: finalPlay,
       like_count: likeCnt,
@@ -1375,9 +1422,139 @@ export function getDemoVideoLaunchBenchmark(stateOrDataset, bvid, hours = null) 
     hitPeers.length >= 2 ? Math.min(...hitPeers.map((p) => p.checkpoint_play)) : null;
   const hitZoneMinOnline =
     hitPeers.length >= 2 ? Math.min(...hitPeers.map((p) => p.checkpoint_max_online)) : null;
+  const hitMultPlays = hitPeers.map((p) => p.play_mult_vs_1h).filter((v) => v != null);
+  const hitMultOnls = hitPeers.map((p) => p.online_mult_vs_1h).filter((v) => v != null);
+  const hitLikeRates = hitPeers.map((p) => p.checkpoint_like_rate).filter((v) => v != null);
+  const hitZoneMinPlayMult = hitMultPlays.length >= 2 ? Math.min(...hitMultPlays) : null;
+  const hitZoneMinOnlineMult = hitMultOnls.length >= 2 ? Math.min(...hitMultOnls) : null;
+  const hitZoneMinLikeRate = hitLikeRates.length >= 2 ? Math.min(...hitLikeRates) : null;
 
   const lePlay = peers.filter((p) => p.checkpoint_play <= target.checkpoint_play).length;
   const leOnl = peers.filter((p) => p.checkpoint_max_online <= target.checkpoint_max_online).length;
+
+  const evalHours = target.reached_checkpoint ? resolvedHours : target.checkpoint_actual_hours;
+  let stage;
+  if (evalHours < 1.0) {
+    stage = {
+      code: "private_base",
+      label: "私域蓄水期",
+      window: "0–1h",
+      eval_hours: evalHours,
+      hint: "前 1h 为纯私域首推基线，爆款与普通稿尚未分流，建议 2.5–4h 观察公域闸门",
+    };
+  } else if (evalHours < 3.0) {
+    stage = {
+      code: "gate1_probe",
+      label: "初探验货期",
+      window: "1–3h",
+      eval_hours: evalHours,
+      hint: "私域结算后切入精准兴趣小池，重点看增速是否止跌与点赞率承接",
+    };
+  } else if (evalHours < 8.0) {
+    stage = {
+      code: "gate2_push",
+      label: "首波推流期",
+      window: "3–8h",
+      eval_hours: evalHours,
+      hint: "核心公域主推放量窗（拐点中位数 3.8h），关注增速反弹与在线反超首小时",
+    };
+  } else if (evalHours < 24.0) {
+    stage = {
+      code: "gate3_breakout",
+      label: "破圈放量期",
+      window: "8–24h",
+      eval_hours: evalHours,
+      hint: "97.5% 首次起量发生在 24h 内，此阶段决定能否冲入泛公域破圈大池",
+    };
+  } else {
+    stage = {
+      code: "settled",
+      label: "长尾定型期",
+      window: "24h+",
+      eval_hours: evalHours,
+      hint: "主推周期基本明朗，预测区间收敛，后续以长尾自然流为主",
+    };
+  }
+
+  const isSettled = evalHours >= 71.5 && target.reached_checkpoint;
+  const isBacktest = target.age_hours >= 72 && !isSettled;
+  const confScore = isSettled
+    ? 100
+    : evalHours <= 1.2
+      ? 35
+      : evalHours <= 3.5
+        ? 48
+        : evalHours <= 6.5
+          ? 64
+          : evalHours <= 12.5
+            ? 78
+            : evalHours <= 24.5
+              ? 88
+              : 95;
+  const confLevel =
+    confScore >= 85 ? "very_high" : confScore >= 68 ? "high" : confScore >= 45 ? "medium" : "low";
+  const confLabel = isSettled
+    ? "已满72h结算"
+    : confLevel === "very_high"
+      ? "极高置信"
+      : confLevel === "high"
+        ? "较高置信"
+        : confLevel === "medium"
+          ? "中等置信"
+          : "早期参考";
+  const spread = isSettled ? 0.05 : Math.max(0.11, 0.44 - Math.log1p(evalHours) * 0.085);
+  const predP50 = isSettled
+    ? target.final_play
+    : Math.max(target.checkpoint_play, Math.round(target.final_play * (isBacktest ? 0.96 : 1.04)));
+  const predP25 = Math.max(target.checkpoint_play, Math.round(predP50 * (1 - spread)));
+  const predP75 = Math.max(predP50, Math.round(predP50 * (1 + spread * 1.15)));
+  const ratioToHit = predP50 / Math.max(1, hitPlay);
+  const hitProb = Math.max(
+    4,
+    Math.min(96, Math.round(100 / (1 + Math.exp(-3.4 * (ratioToHit - 0.92)))))
+  );
+
+  const demoSignals = [];
+  if (target.play_mult_vs_1h != null) {
+    const up = hitZoneMinPlayMult != null ? target.play_mult_vs_1h >= hitZoneMinPlayMult : target.play_mult_vs_1h >= 2.5;
+    demoSignals.push({
+      key: "play_mult_vs_1h",
+      label: "播放倍增",
+      detail: `播放倍增 ${target.play_mult_vs_1h.toFixed(1)}×`,
+      direction: up ? "up" : "down",
+      impact: up ? 0.28 : -0.18,
+    });
+  }
+  if (target.online_mult_vs_1h != null) {
+    const up = target.online_mult_vs_1h >= 1.0;
+    demoSignals.push({
+      key: "online_mult_vs_1h",
+      label: "在线反超",
+      detail: `在线 ${target.online_mult_vs_1h.toFixed(2)}× vs 1h`,
+      direction: up ? "up" : "down",
+      impact: up ? 0.24 : -0.16,
+    });
+  }
+  if (target.mlr_1_4h_retention != null) {
+    const retPct = Math.round(target.mlr_1_4h_retention * 100);
+    demoSignals.push({
+      key: "mlr_1_4h_retention",
+      label: "点赞保持",
+      detail: `1–4h点赞保持 ${retPct}%`,
+      direction: retPct >= 90 ? "up" : retPct < 70 ? "down" : "neutral",
+      impact: retPct >= 90 ? 0.2 : retPct < 70 ? -0.18 : 0,
+    });
+  }
+  if (target.checkpoint_like_rate != null) {
+    const up = hitZoneMinLikeRate != null ? target.checkpoint_like_rate >= hitZoneMinLikeRate : target.checkpoint_like_rate >= 7.5;
+    demoSignals.push({
+      key: "checkpoint_like_rate",
+      label: "节点点赞率",
+      detail: `点赞率 ${target.checkpoint_like_rate.toFixed(1)}%`,
+      direction: up ? "up" : "neutral",
+      impact: up ? 0.14 : 0,
+    });
+  }
 
   return {
     bvid: target.bvid,
@@ -1390,11 +1567,32 @@ export function getDemoVideoLaunchBenchmark(stateOrDataset, bvid, hours = null) 
     target_has_birth_tracking: true,
     target_reached_checkpoint: target.reached_checkpoint,
     monitoring_started_ts: nowTs - 14 * 86400,
+    stage,
+    forecast: {
+      eval_hours: evalHours,
+      is_backtest: isBacktest,
+      is_settled: isSettled,
+      actual_final_play: target.final_play,
+      pred_p25: predP25,
+      pred_p50: predP50,
+      pred_p75: predP75,
+      hit_play_threshold: hitPlay,
+      hit_probability: hitProb,
+      confidence_score: confScore,
+      confidence_level: confLevel,
+      confidence_label: confLabel,
+      peer_train_count: peers.length,
+      model_version: "demo-gate-v2",
+      signals: demoSignals.slice(0, 4),
+    },
     thresholds: {
       hit_play: hitPlay,
       mid_play: midPlay,
       hit_zone_min_play: hitZoneMinPlay,
       hit_zone_min_online: hitZoneMinOnline,
+      hit_zone_min_play_mult: hitZoneMinPlayMult,
+      hit_zone_min_online_mult: hitZoneMinOnlineMult,
+      hit_zone_min_like_rate: hitZoneMinLikeRate,
     },
     target,
     peers,

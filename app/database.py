@@ -7,6 +7,7 @@ import json
 from operator import itemgetter
 import os
 import sqlite3
+import statistics
 import threading
 import time
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from app.auth import hash_password
 from app.bilibili.client import parse_online_count
 from app.bilibili.zones import resolve_video_zone
 from app.config import DB_PATH, DEFAULT_SETTINGS, get_default_admin_password
+from app.launch_forecast import forecast_launch_72h, resolve_launch_stage, velocity_window
 
 ONLINE_COUNT_RULE = "single_cid_minus_1_v2"
 LEGACY_ONLINE_COUNT_RULE_V1 = "minus_1_per_cid_v1"
@@ -387,8 +389,8 @@ class _ProfilePlays:
                 self.peaks.append(peak)
 
     @classmethod
-    def from_profile(cls, profile: dict[str, Any]) -> "_ProfilePlays":
-        points = profile.get("p")
+    def from_profile(cls, profile: dict[str, Any], key: str = "p") -> "_ProfilePlays":
+        points = profile.get(key)
         return points if isinstance(points, cls) else cls(points or ())
 
     def bounds(
@@ -4968,58 +4970,94 @@ class Database:
 
         return play_val, max_onl
 
+    @staticmethod
+    def _compress_flat_runs(raw_pts: list[tuple[int, int]]) -> list[list[int]]:
+        """Lossless flat-run compression preserving exact pre/post bounds for any tol_sec >= 1800."""
+        pts: list[list[int]] = []
+        n_p = len(raw_pts)
+        for idx, (off, val) in enumerate(raw_pts):
+            if not pts:
+                pts.append([off, val])
+                continue
+            prev_off, prev_val = pts[-1]
+            is_last = idx == n_p - 1
+            next_same = (not is_last) and (raw_pts[idx + 1][1] == val)
+            if (
+                val == prev_val
+                and next_same
+                and (raw_pts[idx + 1][0] - prev_off) <= LAUNCH_PROFILE_MAX_GAP_SEC
+            ):
+                continue
+            pts.append([off, val])
+        return pts
+
     @classmethod
     def _build_launch_profile_from_series(
         cls,
         pubdate: int,
-        merged: list[tuple[int, Optional[int], int]],
+        merged: list[tuple[Any, ...]],
+        *,
+        _horizon_sec: Optional[int] = None,
     ) -> dict[str, Any]:
-        """Compress a video's settled [0..72h+pad] series into a lossless compact launch profile."""
-        horizon_sec = LAUNCH_PROFILE_HORIZON_HOURS * 3600
+        """Compress a video's settled [0..72h+pad] series into a lossless compact v2 launch profile."""
+        horizon_sec = _horizon_sec if _horizon_sec is not None else LAUNCH_PROFILE_HORIZON_HOURS * 3600
         max_onl_end = pubdate + horizon_sec + 600
         online_steps: list[list[int]] = []
         max_onl = 0
         raw_play_pts: list[tuple[int, int]] = []
+        raw_like_pts: list[tuple[int, int]] = []
+        raw_onl_off_pts: list[tuple[int, int]] = []
         onl_pts: list[tuple[int, int]] = []
 
-        for ts, play, onl in merged:
+        for row in merged:
+            ts = row[0]
+            play = row[1]
+            onl = row[2]
+            like = row[3] if len(row) >= 4 else None
             if ts < pubdate:
                 continue
+            off = ts - pubdate
             o_val = max(0, int(onl or 0))
             onl_pts.append((ts, o_val))
+            if raw_onl_off_pts and raw_onl_off_pts[-1][0] == off:
+                if o_val > raw_onl_off_pts[-1][1]:
+                    raw_onl_off_pts[-1] = (off, o_val)
+            else:
+                raw_onl_off_pts.append((off, o_val))
             if ts <= max_onl_end and o_val > max_onl:
                 max_onl = o_val
-                off = ts - pubdate
                 if online_steps and online_steps[-1][0] == off:
                     online_steps[-1][1] = max_onl
                 else:
                     online_steps.append([off, max_onl])
             if play is not None:
                 p_val = max(0, int(play))
-                off = ts - pubdate
                 if raw_play_pts and raw_play_pts[-1][0] == off:
                     if p_val > raw_play_pts[-1][1]:
                         raw_play_pts[-1] = (off, p_val)
                 else:
                     raw_play_pts.append((off, p_val))
+            if like is not None:
+                l_val = max(0, int(like))
+                if raw_like_pts and raw_like_pts[-1][0] == off:
+                    if l_val > raw_like_pts[-1][1]:
+                        raw_like_pts[-1] = (off, l_val)
+                else:
+                    raw_like_pts.append((off, l_val))
 
-        # Lossless flat-run compression preserving exact pre/post bounds for any tol_sec >= 1800
-        play_pts: list[list[int]] = []
-        n_p = len(raw_play_pts)
-        for idx, (off, val) in enumerate(raw_play_pts):
-            if not play_pts:
-                play_pts.append([off, val])
+        play_pts = cls._compress_flat_runs(raw_play_pts)
+        like_pts = cls._compress_flat_runs(raw_like_pts)
+
+        # Compact sampled online points: keep first, last, >=600s cadence, or >=max(2, 15%) jump
+        sampled_online_pts: list[list[int]] = []
+        n_o = len(raw_onl_off_pts)
+        for idx, (off, o_val) in enumerate(raw_onl_off_pts):
+            if not sampled_online_pts or idx == n_o - 1:
+                sampled_online_pts.append([off, o_val])
                 continue
-            prev_off, prev_val = play_pts[-1]
-            is_last = idx == n_p - 1
-            next_same = (not is_last) and (raw_play_pts[idx + 1][1] == val)
-            if (
-                val == prev_val
-                and next_same
-                and (raw_play_pts[idx + 1][0] - prev_off) <= LAUNCH_PROFILE_MAX_GAP_SEC
-            ):
-                continue
-            play_pts.append([off, val])
+            last_off, last_onl = sampled_online_pts[-1]
+            if (off - last_off) >= 600 or abs(o_val - last_onl) >= max(2, int(last_onl * 0.15)):
+                sampled_online_pts.append([off, o_val])
 
         # Precompute exact nearest-online values at fixed curve checkpoints [6, 12, 24, 48, 72]h
         cp_onlines: dict[str, Optional[int]] = {}
@@ -5040,10 +5078,12 @@ class Database:
             cp_onlines[str(h)] = best[1] if (best is not None and abs(best[0] - target_ts) <= tol) else None
 
         return {
-            "v": 1,
+            "v": 2,
             "o": online_steps,
             "p": play_pts,
             "c": cp_onlines,
+            "l": like_pts,
+            "os": sampled_online_pts,
         }
 
     @classmethod
@@ -5053,18 +5093,18 @@ class Database:
         bvid: str,
         pubdate: int,
         end_ts: int,
-    ) -> list[tuple[int, Optional[int], int]]:
-        # Both branches are already ordered by their covering indexes. SQLite
-        # merges them, with the snapshot branch first for equal timestamps.
+    ) -> list[tuple[int, Optional[int], int, Optional[int]]]:
+        # Both branches are already ordered by their covering indexes (which include like_count).
+        # SQLite merges them, with the snapshot branch first for equal timestamps.
         cur = conn.cursor()
         cur.row_factory = None
         return cur.execute(
             """
-            SELECT collected_at_ts, play_count, online_count
+            SELECT collected_at_ts, play_count, online_count, like_count
             FROM video_online_snapshots
             WHERE bvid = ?1 AND collected_at_ts BETWEEN ?2 AND ?3
             UNION ALL
-            SELECT collected_at_ts, play_count, online_count
+            SELECT collected_at_ts, play_count, online_count, like_count
             FROM video_pulse_snapshots
             WHERE bvid = ?1 AND collected_at_ts BETWEEN ?2 AND ?3
             ORDER BY collected_at_ts ASC
@@ -5132,6 +5172,271 @@ class Database:
             play_val = max(0, int(fallback_play))
 
         return play_val, max_onl
+
+    @staticmethod
+    def _interp_profile_series(
+        series: _ProfilePlays,
+        target_off: int,
+        tolerance_sec: int,
+    ) -> Optional[int]:
+        if target_off <= 0:
+            return 0
+        if not series.offsets:
+            return None
+        pre, post = series.bounds(target_off)
+        pre_ok = pre is not None and pre[0] >= 0 and (target_off - pre[0]) <= tolerance_sec
+        post_ok = post is not None and (post[0] - target_off) <= tolerance_sec
+        if pre_ok and post_ok:
+            assert pre is not None and post is not None
+            if pre[0] == post[0]:
+                return max(pre[1], post[1])
+            ratio = (target_off - pre[0]) / (post[0] - pre[0])
+            interp = int(round(pre[1] + max(0, post[1] - pre[1]) * ratio))
+            return max(pre[1], interp)
+        if pre_ok:
+            assert pre is not None
+            return pre[1]
+        if post_ok:
+            assert post is not None
+            return post[1]
+        return None
+
+    @staticmethod
+    def _cur_online_from_sampled(
+        os_pts: list[list[int]],
+        target_off: int,
+        tol_sec: int,
+    ) -> Optional[int]:
+        if not os_pts:
+            return None
+        lo_off = target_off - 900
+        hi_off = target_off + 600
+        lo, hi = 0, len(os_pts)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if os_pts[mid][0] < lo_off:
+                lo = mid + 1
+            else:
+                hi = mid
+        vals: list[int] = []
+        idx = lo
+        while idx < len(os_pts) and os_pts[idx][0] <= hi_off:
+            vals.append(int(os_pts[idx][1]))
+            idx += 1
+        if vals:
+            return int(round(statistics.median(vals)))
+        # Fall back to nearest sampled point within tolerance
+        cands: list[tuple[int, int]] = []
+        if lo - 1 >= 0:
+            cands.append((os_pts[lo - 1][0], int(os_pts[lo - 1][1])))
+        if lo < len(os_pts):
+            cands.append((os_pts[lo][0], int(os_pts[lo][1])))
+        if not cands:
+            return None
+        best = min(cands, key=lambda x: abs(x[0] - target_off))
+        if abs(best[0] - target_off) <= max(1800, tol_sec):
+            return best[1]
+        return None
+
+    @classmethod
+    def _eval_launch_profile_features(
+        cls,
+        profile: dict[str, Any],
+        pubdate: int,
+        eval_hours: float,
+        now_ts: int,
+        tolerance_sec: int,
+        *,
+        fallback_play: Optional[int] = None,
+        fallback_online: int = 0,
+        fallback_like: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Evaluate full launch telemetry & forecast features from a v1/v2 launch profile."""
+        target_off = int(round(eval_hours * 3600))
+        target_ts = pubdate + target_off
+        reached = now_ts >= target_ts - 900
+        actual_h = eval_hours if reached else max(0.0, (now_ts - pubdate) / 3600.0)
+        eff_off = target_off if reached else max(0, now_ts - pubdate)
+
+        play_h, max_online_h = cls._eval_launch_profile_checkpoint(
+            profile,
+            pubdate,
+            target_ts,
+            now_ts,
+            tolerance_sec,
+            fallback_play=fallback_play,
+            fallback_online=fallback_online,
+        )
+
+        plays = _ProfilePlays.from_profile(profile, "p")
+        raw_l = profile.get("l")
+        if isinstance(raw_l, _ProfilePlays):
+            likes: Optional[_ProfilePlays] = raw_l if len(raw_l.offsets) > 0 else None
+        elif raw_l:
+            packed_l = _ProfilePlays(raw_l)
+            likes = packed_l if len(packed_l.offsets) > 0 else None
+        else:
+            likes = None
+
+        # Current online near checkpoint (or live tip when unreached)
+        os_pts: list[list[int]] = profile.get("os") or []
+        cur_online_h: Optional[int] = None
+        if now_ts < target_ts:
+            sampled_live = cls._cur_online_from_sampled(os_pts, eff_off, max(1800, tolerance_sec))
+            if sampled_live is not None:
+                cur_online_h = max(sampled_live, max(0, int(fallback_online or 0))) if fallback_online else sampled_live
+            else:
+                cur_online_h = max(0, int(fallback_online or 0))
+        else:
+            if os_pts:
+                cur_online_h = cls._cur_online_from_sampled(os_pts, target_off, tolerance_sec)
+            else:
+                cp_onlines: dict[str, Optional[int]] = profile.get("c") or {}
+                best_cp: Optional[tuple[float, int]] = None
+                cp_tol_h = max(0.75, eval_hours * 0.2)
+                for k_str, val in cp_onlines.items():
+                    if val is None:
+                        continue
+                    try:
+                        kh = float(k_str)
+                    except (ValueError, TypeError):
+                        continue
+                    dist = abs(kh - eval_hours)
+                    if dist <= cp_tol_h and (best_cp is None or dist < best_cp[0]):
+                        best_cp = (dist, max(0, int(val)))
+                if best_cp is not None:
+                    cur_online_h = best_cp[1]
+            if cur_online_h is None and abs(now_ts - target_ts) <= 900:
+                cur_online_h = max(0, int(fallback_online or 0))
+
+        # Checkpoint likes
+        like_h: Optional[int] = None
+        if now_ts < target_ts:
+            if fallback_like is not None:
+                like_h = max(0, int(fallback_like))
+            elif likes is not None:
+                like_h = cls._interp_profile_series(likes, eff_off, max(1800, tolerance_sec))
+        else:
+            if likes is not None:
+                like_h = cls._interp_profile_series(likes, target_off, tolerance_sec)
+            if like_h is None and fallback_like is not None and abs(now_ts - target_ts) <= max(tolerance_sec, 1800):
+                like_h = max(0, int(fallback_like))
+
+        # 1h private-domain baseline
+        play_1h: Optional[int] = None
+        max_online_1h: Optional[int] = None
+        like_1h: Optional[int] = None
+        if actual_h >= 0.95 and now_ts >= pubdate + 2700:
+            if reached and abs(eval_hours - 1.0) <= 0.05:
+                play_1h = play_h
+                max_online_1h = max_online_h if (play_h is not None or max_online_h > 0) else None
+                like_1h = like_h
+            else:
+                p1, o1 = cls._eval_launch_profile_checkpoint(
+                    profile, pubdate, pubdate + 3600, now_ts, 1800
+                )
+                play_1h = p1
+                max_online_1h = o1 if (p1 is not None or o1 > 0) else None
+                if likes is not None:
+                    like_1h = cls._interp_profile_series(likes, 3600, 1800)
+
+        # Recent velocity (plays/hour over calibrated velocity_window)
+        recent_vel_h: Optional[float] = None
+        if play_h is not None:
+            win = velocity_window(max(0.25, actual_h))
+            prev_off = max(0, int(round(eff_off - win * 3600)))
+            p_prev = (
+                0
+                if prev_off <= 0
+                else cls._interp_profile_series(plays, prev_off, max(1800, tolerance_sec))
+            )
+            if p_prev is not None:
+                recent_vel_h = round(max(0.0, float(play_h - p_prev)) / win, 1)
+            elif plays.offsets:
+                pre, post = plays.bounds(eff_off)
+                span_limit = max(7200, tolerance_sec * 2)
+                if pre is not None and post is not None and post[0] > pre[0] and (post[0] - pre[0]) <= span_limit:
+                    recent_vel_h = round(
+                        max(0.0, float(post[1] - pre[1])) * 3600.0 / float(post[0] - pre[0]), 1
+                    )
+                elif pre is not None and eff_off > pre[0] and (eff_off - pre[0]) <= span_limit and play_h >= pre[1]:
+                    recent_vel_h = round(
+                        max(0.0, float(play_h - pre[1])) * 3600.0 / float(eff_off - pre[0]), 1
+                    )
+
+        # 1-4h marginal like-rate retention vs 0-1h like rate
+        mlr_1_4h_retention: Optional[float] = None
+        if (
+            actual_h >= 1.25
+            and play_1h is not None
+            and like_1h is not None
+            and play_1h >= 10
+            and likes is not None
+        ):
+            hb = min(actual_h, 4.0)
+            hb_off = int(round(hb * 3600))
+            if abs(hb - actual_h) <= 0.05:
+                pb, lb = play_h, like_h
+            else:
+                pb = cls._interp_profile_series(plays, hb_off, 1800)
+                lb = cls._interp_profile_series(likes, hb_off, 1800)
+            lr1 = float(like_1h) / max(10.0, float(play_1h))
+            if pb is not None and lb is not None and (pb - play_1h) >= 20 and lr1 >= 0.005:
+                mlr_1_4h_retention = round(
+                    max(0.0, float(lb - like_1h)) / float(pb - play_1h) / lr1, 3
+                )
+
+        play_72h: Optional[int] = None
+        if now_ts >= pubdate + 72 * 3600 - 3600:
+            play_72h = cls._interp_profile_series(plays, 72 * 3600, 10800)
+
+        return {
+            "play_h": play_h,
+            "max_online_h": max_online_h,
+            "cur_online_h": cur_online_h,
+            "like_h": like_h,
+            "play_1h": play_1h,
+            "max_online_1h": max_online_1h,
+            "like_1h": like_1h,
+            "recent_vel_h": recent_vel_h,
+            "mlr_1_4h_retention": mlr_1_4h_retention,
+            "play_72h": play_72h,
+        }
+
+    @classmethod
+    def _query_video_checkpoint_features(
+        cls,
+        conn: sqlite3.Connection,
+        bvid: str,
+        pubdate: int,
+        eval_hours: float,
+        now_ts: int,
+        tolerance_sec: int,
+        *,
+        fallback_play: Optional[int] = None,
+        fallback_online: int = 0,
+        fallback_like: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Evaluate full launch telemetry & forecast features via a single covering-index series scan."""
+        target_off = int(round(eval_hours * 3600))
+        target_ts = pubdate + target_off
+        end_ts = min(now_ts, max(target_ts, pubdate + 4 * 3600) + max(tolerance_sec, 1800))
+        series = cls._fetch_early_series_tuples(conn, bvid, pubdate, end_ts)
+        ephemeral = cls._build_launch_profile_from_series(
+            pubdate,
+            series,
+            _horizon_sec=max(LAUNCH_PROFILE_HORIZON_HOURS * 3600, target_off + 600),
+        )
+        return cls._eval_launch_profile_features(
+            ephemeral,
+            pubdate,
+            eval_hours,
+            now_ts,
+            tolerance_sec,
+            fallback_play=fallback_play,
+            fallback_online=fallback_online,
+            fallback_like=fallback_like,
+        )
 
     @staticmethod
     def _eval_launch_profile_curve(
@@ -5216,10 +5521,13 @@ class Database:
                     continue
                 try:
                     parsed = json.loads(r_json)
-                    if isinstance(parsed, dict) and parsed.get("v") == 1:
-                        parsed["p"] = _ProfilePlays.from_profile(parsed)
-                        result[r_bvid] = parsed
-                        loaded_from_db.append((r_bvid, int(r_pub), parsed))
+                    if isinstance(parsed, dict) and parsed.get("v") in (1, 2):
+                        packed = dict(parsed)
+                        packed["p"] = _ProfilePlays.from_profile(parsed, "p")
+                        if "l" in parsed and parsed["l"] is not None:
+                            packed["l"] = _ProfilePlays.from_profile(parsed, "l")
+                        result[r_bvid] = packed
+                        loaded_from_db.append((r_bvid, int(r_pub), packed))
                 except (ValueError, TypeError, OverflowError):
                     continue
 
@@ -5250,10 +5558,13 @@ class Database:
             )
             for bvid, pubdate, prof in profiles
         ]
-        packed = [
-            (bvid, int(pubdate), {**prof, "p": _ProfilePlays.from_profile(prof)})
-            for bvid, pubdate, prof in profiles
-        ]
+        packed: list[tuple[str, int, dict[str, Any]]] = []
+        for bvid, pubdate, prof in profiles:
+            p_copy = dict(prof)
+            p_copy["p"] = _ProfilePlays.from_profile(prof, "p")
+            if "l" in prof and prof["l"] is not None:
+                p_copy["l"] = _ProfilePlays.from_profile(prof, "l")
+            packed.append((bvid, int(pubdate), p_copy))
         with self._launch_profile_lock:
             for bvid, pubdate, prof in packed:
                 self._launch_profile_cache[bvid] = (pubdate, prof)
@@ -5299,7 +5610,7 @@ class Database:
                 FROM videos v
                 LEFT JOIN video_launch_profiles p
                   ON p.bvid = v.bvid AND p.pubdate = v.pubdate
-                WHERE p.bvid IS NULL
+                WHERE (p.bvid IS NULL OR p.profile_json NOT LIKE '{"v":2,%')
                   AND v.pubdate >= ?
                   AND v.pubdate <= ?
                 ORDER BY v.pubdate DESC
@@ -5428,7 +5739,9 @@ class Database:
                 if settled_candidates:
                     profile_map = self._load_launch_profiles_batch(conn, settled_candidates)
 
-            def _build_entry(row: sqlite3.Row, *, is_target: bool) -> Optional[dict[str, Any]]:
+            def _build_entry(
+                row: sqlite3.Row, *, is_target: bool
+            ) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
                 v_bvid = str(row["bvid"])
                 v_pub = int(row["pubdate"] or 0)
                 if v_pub <= 0:
@@ -5444,6 +5757,14 @@ class Database:
                     if not reached:
                         return None
 
+                fb_play = int(row["play_count"] or 0) if is_target else None
+                fb_onl = int(row["last_online_count"] or 0)
+                fb_like = (
+                    int(row["like_count"])
+                    if (is_target and row["like_count"] is not None and int(row["like_count"]) > 0)
+                    else None
+                )
+
                 if can_use_profiles and v_pub <= settle_cutoff:
                     prof = profile_map.get(v_bvid)
                     if prof is None:
@@ -5452,26 +5773,30 @@ class Database:
                         prof = self._build_launch_profile_from_series(v_pub, series)
                         profile_map[v_bvid] = prof
                         new_profiles_to_persist.append((v_bvid, v_pub, prof))
-                    play_val, max_onl = self._eval_launch_profile_checkpoint(
+                    feats = self._eval_launch_profile_features(
                         prof,
                         v_pub,
-                        v_target_ts,
+                        resolved_hours,
                         now_epoch,
                         tol_sec,
-                        fallback_play=int(row["play_count"] or 0) if is_target else None,
-                        fallback_online=int(row["last_online_count"] or 0),
+                        fallback_play=fb_play,
+                        fallback_online=fb_onl,
+                        fallback_like=fb_like,
                     )
                 else:
-                    play_val, max_onl = self._query_video_checkpoint_metrics(
+                    feats = self._query_video_checkpoint_features(
                         conn,
                         v_bvid,
                         v_pub,
-                        v_target_ts,
+                        resolved_hours,
                         now_epoch,
                         tol_sec,
-                        fallback_play=int(row["play_count"] or 0) if is_target else None,
-                        fallback_online=int(row["last_online_count"] or 0),
+                        fallback_play=fb_play,
+                        fallback_online=fb_onl,
+                        fallback_like=fb_like,
                     )
+                play_val = feats["play_h"]
+                max_onl = feats["max_online_h"]
                 if play_val is None:
                     return None
 
@@ -5490,7 +5815,35 @@ class Database:
                 reply_cnt = max(0, int(row["reply_count"] or 0))
                 like_rate = min(100.0, round(like_cnt * 100.0 / cur_play, 2)) if cur_play > 0 else 0.0
 
-                return {
+                actual_h = resolved_hours if reached else round(v_age_h, 1)
+                play_1h = feats["play_1h"]
+                max_online_1h = feats["max_online_1h"]
+                cur_online = feats["cur_online_h"]
+                cp_like = feats["like_h"]
+                cp_like_rate = (
+                    min(100.0, round(cp_like * 100.0 / play_val, 2))
+                    if (cp_like is not None and play_val >= 20)
+                    else None
+                )
+                play_mult_vs_1h = (
+                    round(play_val / play_1h, 2)
+                    if (actual_h >= 1.1 and play_1h is not None and play_1h >= 10)
+                    else None
+                )
+                online_mult_vs_1h = (
+                    round(max_onl / max_online_1h, 2)
+                    if (actual_h >= 1.1 and max_online_1h is not None and max_online_1h >= 1)
+                    else None
+                )
+                recent_vel = feats["recent_vel_h"]
+                vel_retention_vs_1h = (
+                    round(recent_vel / play_1h, 3)
+                    if (actual_h >= 1.1 and recent_vel is not None and play_1h is not None and play_1h >= 10)
+                    else None
+                )
+                mlr_ret = feats["mlr_1_4h_retention"]
+
+                entry = {
                     "bvid": v_bvid,
                     "title": str(row["title"] or v_bvid),
                     "pubdate": v_pub,
@@ -5498,35 +5851,125 @@ class Database:
                     "age_hours": round(v_age_h, 1),
                     "checkpoint_play": play_val,
                     "checkpoint_max_online": max_onl,
-                    "checkpoint_actual_hours": resolved_hours if reached else round(v_age_h, 1),
+                    "checkpoint_actual_hours": actual_h,
                     "final_play": final_play,
                     "play_count_7d": p7d_view,
                     "like_count": like_cnt,
                     "coin_count": coin_cnt,
                     "reply_count": reply_cnt,
                     "like_rate": like_rate,
+                    "play_1h": play_1h,
+                    "max_online_1h": max_online_1h,
+                    "cur_online": cur_online,
+                    "checkpoint_like": cp_like,
+                    "checkpoint_like_rate": cp_like_rate,
+                    "play_mult_vs_1h": play_mult_vs_1h,
+                    "online_mult_vs_1h": online_mult_vs_1h,
+                    "recent_vel_per_hour": recent_vel,
+                    "vel_retention_vs_1h": vel_retention_vs_1h,
+                    "mlr_1_4h_retention": mlr_ret,
                     "tier": "target" if is_target else "low",
                     "is_target": is_target,
                     "reached_checkpoint": reached,
                 }
+                feat_bundle = {
+                    **feats,
+                    "pubdate": v_pub,
+                    "age_hours": v_age_h,
+                    "final_play": final_play,
+                }
+                return entry, feat_bundle
 
             target_has_birth = bool(
                 target_pub > 0
                 and (birth_cutoff_ts == 0 or target_pub >= birth_cutoff_ts)
             )
-            target_entry = (
+            target_built = (
                 _build_entry(target_row, is_target=True)
                 if target_has_birth
                 else None
             )
+            target_entry = target_built[0] if target_built is not None else None
+            target_feat_bundle = target_built[1] if target_built is not None else None
 
             peers: list[dict[str, Any]] = []
+            peer_bundles: list[tuple[sqlite3.Row, dict[str, Any], dict[str, Any]]] = []
             for row in peer_rows:
-                entry = _build_entry(row, is_target=False)
-                if entry is not None:
-                    peers.append(entry)
+                built = _build_entry(row, is_target=False)
+                if built is not None:
+                    p_entry, p_feat = built
+                    peers.append(p_entry)
+                    peer_bundles.append((row, p_entry, p_feat))
                     if len(peers) >= max_peers:
                         break
+
+            # Determine honest evaluation age for stage & forecast (unreached-checkpoint protection)
+            if target_entry is not None and not target_entry["reached_checkpoint"]:
+                h_eval = round(max(0.5, min(resolved_hours, target_age_hours)), 1)
+                tol_eval = 1800 if h_eval <= 3.0 else (3600 if h_eval <= 12.0 else 7200)
+                eval_can_use_profiles = h_eval <= float(LAUNCH_PROFILE_HORIZON_HOURS)
+                if eval_can_use_profiles and not profile_map:
+                    eval_settled = [
+                        (str(r["bvid"]), int(r["pubdate"] or 0))
+                        for r, _, _ in peer_bundles
+                        if 0 < int(r["pubdate"] or 0) <= settle_cutoff
+                    ]
+                    if eval_settled:
+                        profile_map = self._load_launch_profiles_batch(conn, eval_settled)
+                forecast_peer_feats: list[dict[str, Any]] = []
+                for p_row, p_entry, _ in peer_bundles:
+                    v_pub = int(p_row["pubdate"] or 0)
+                    v_age_h = max(0.0, (now_epoch - v_pub) / 3600.0)
+                    if v_age_h < 71.5:
+                        continue
+                    v_bvid = str(p_row["bvid"])
+                    if eval_can_use_profiles and v_pub <= settle_cutoff:
+                        prof = profile_map.get(v_bvid)
+                        if prof is None:
+                            end_ts = v_pub + LAUNCH_PROFILE_HORIZON_HOURS * 3600 + LAUNCH_PROFILE_SETTLE_PAD_SEC
+                            series = self._fetch_early_series_tuples(conn, v_bvid, v_pub, end_ts)
+                            prof = self._build_launch_profile_from_series(v_pub, series)
+                            profile_map[v_bvid] = prof
+                            new_profiles_to_persist.append((v_bvid, v_pub, prof))
+                        pf = self._eval_launch_profile_features(
+                            prof, v_pub, h_eval, now_epoch, tol_eval
+                        )
+                    else:
+                        pf = self._query_video_checkpoint_features(
+                            conn, v_bvid, v_pub, h_eval, now_epoch, tol_eval
+                        )
+                    if pf["play_h"] is None or pf["play_h"] <= 0:
+                        continue
+                    p72_val = pf.get("play_72h")
+                    if p72_val is None or p72_val < pf["play_h"]:
+                        p72_val = max(pf["play_h"], p_entry["final_play"])
+                    forecast_peer_feats.append(
+                        {
+                            **pf,
+                            "pubdate": v_pub,
+                            "play_72h": p72_val,
+                            "final_play": p_entry["final_play"],
+                        }
+                    )
+            else:
+                h_eval = resolved_hours
+                forecast_peer_feats = []
+                if target_entry is not None:
+                    for _, p_entry, p_feat in peer_bundles:
+                        if p_feat["age_hours"] < 71.5:
+                            continue
+                        ph_val = p_feat.get("play_h")
+                        if ph_val is None or ph_val <= 0:
+                            continue
+                        p72_val = p_feat.get("play_72h")
+                        if p72_val is None or p72_val < ph_val:
+                            p72_val = max(ph_val, p_entry["final_play"])
+                        forecast_peer_feats.append(
+                            {
+                                **p_feat,
+                                "play_72h": p72_val,
+                            }
+                        )
 
         if new_profiles_to_persist:
             self._persist_launch_profiles(new_profiles_to_persist)
@@ -5574,6 +6017,9 @@ class Database:
 
         hit_zone_min_play: Optional[int] = None
         hit_zone_min_online: Optional[int] = None
+        hit_zone_min_play_mult: Optional[float] = None
+        hit_zone_min_online_mult: Optional[float] = None
+        hit_zone_min_like_rate: Optional[float] = None
         if len(hit_peers) >= 2:
             hp_plays = sorted(p["checkpoint_play"] for p in hit_peers)
             hp_onls = sorted(p["checkpoint_max_online"] for p in hit_peers)
@@ -5582,6 +6028,22 @@ class Database:
             hit_zone_min_play = hp_plays[idx]
             hit_zone_min_online = hp_onls[idx]
 
+        def _hit_zone_min_float(vals: list[float]) -> Optional[float]:
+            if len(vals) < 2:
+                return None
+            s = sorted(vals)
+            return s[1 if len(s) >= 6 else 0]
+
+        hit_zone_min_play_mult = _hit_zone_min_float(
+            [p["play_mult_vs_1h"] for p in hit_peers if p["play_mult_vs_1h"] is not None]
+        )
+        hit_zone_min_online_mult = _hit_zone_min_float(
+            [p["online_mult_vs_1h"] for p in hit_peers if p["online_mult_vs_1h"] is not None]
+        )
+        hit_zone_min_like_rate = _hit_zone_min_float(
+            [p["checkpoint_like_rate"] for p in hit_peers if p["checkpoint_like_rate"] is not None]
+        )
+
         play_percentile: Optional[float] = None
         online_percentile: Optional[float] = None
         if target_entry is not None and peers:
@@ -5589,6 +6051,18 @@ class Database:
             le_onl = sum(1 for p in peers if p["checkpoint_max_online"] <= target_entry["checkpoint_max_online"])
             play_percentile = round(le_play * 100.0 / len(peers), 1)
             online_percentile = round(le_onl * 100.0 / len(peers), 1)
+
+        stage = resolve_launch_stage(h_eval)
+        forecast: Optional[dict[str, Any]] = None
+        if target_entry is not None and target_feat_bundle is not None:
+            forecast = forecast_launch_72h(
+                target_feat_bundle,
+                forecast_peer_feats,
+                eval_hours=h_eval,
+                hit_play=hit_play,
+                target_age_hours=target_age_hours,
+                actual_final_play=target_entry["final_play"],
+            )
 
         return {
             "bvid": bvid,
@@ -5602,11 +6076,16 @@ class Database:
             "target_has_birth_tracking": target_has_birth and target_entry is not None,
             "target_reached_checkpoint": bool(target_entry and target_entry["reached_checkpoint"]),
             "monitoring_started_ts": monitoring_started_ts,
+            "stage": stage,
+            "forecast": forecast,
             "thresholds": {
                 "hit_play": hit_play,
                 "mid_play": mid_play,
                 "hit_zone_min_play": hit_zone_min_play,
                 "hit_zone_min_online": hit_zone_min_online,
+                "hit_zone_min_play_mult": hit_zone_min_play_mult,
+                "hit_zone_min_online_mult": hit_zone_min_online_mult,
+                "hit_zone_min_like_rate": hit_zone_min_like_rate,
             },
             "target": target_entry,
             "peers": peers,
@@ -5635,7 +6114,8 @@ class Database:
         play_pts: list[tuple[int, int]] = []
         onl_pts: list[tuple[int, int]] = []
         running_play = 0
-        for ts, play, onl in points:
+        for row in points:
+            ts, play, onl = row[0], row[1], row[2]
             if ts < pubdate - 300:
                 continue
             onl_pts.append((ts, max(0, int(onl))))

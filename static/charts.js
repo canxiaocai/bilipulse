@@ -4,7 +4,7 @@
  * ResizeObserver crisp re-layout, linked crosshair sync, and sharp 0px / 45deg geometry.
  */
 
-import { prefersReducedMotion } from './motion.js?v=20261213b';
+import { prefersReducedMotion } from './motion.js?v=20261218a';
 
 /** @type {WeakMap<HTMLElement, object>} */
 const containerRegistry = new WeakMap();
@@ -1942,10 +1942,11 @@ export function clearLaunchBenchmarkChart(container) {
 /**
  * Renders the interactive "Same-Age Launch Benchmark" scatter plot inside the video modal.
  * Zero external dependencies, crisp SVG, responsive ResizeObserver, hover HUD & peer click navigation.
+ * Supports dual views: "scale" (plays × peak online) and "momentum" (1h like-rate / 1h-relative breakout).
  *
  * @param {HTMLElement} container
  * @param {object} payload
- * @param {{ onSelectVideo?: (bvid: string, title: string) => void }} [options]
+ * @param {{ viewMode?: 'scale' | 'momentum', onSelectVideo?: (bvid: string, title: string) => void, onHoverBvid?: (bvid: string | null) => void }} [options]
  */
 export function renderLaunchBenchmarkChart(container, payload, options = {}) {
   if (!container) return;
@@ -1961,17 +1962,64 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     return;
   }
 
+  const viewMode = options.viewMode === 'momentum' ? 'momentum' : 'scale';
   const hoursVal = safeNum(payload?.hours ?? 8);
   const hoursLabel = `${hoursVal > 0 ? hoursVal : 8}h`;
+  const isEarlyLikeView = viewMode === 'momentum' && hoursVal <= 1.2;
+  const isMultMomentumView = viewMode === 'momentum' && hoursVal > 1.2;
+
+  const toFiniteOrNull = (val) => {
+    if (val == null || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  };
+  const formatDecimalTick = (val) => {
+    const n = Number(val || 0);
+    if (!Number.isFinite(n) || Math.abs(n) < 1e-9) return '0';
+    if (Math.abs(n - Math.round(n)) < 1e-4) return String(Math.round(n));
+    if (Math.abs(n * 10 - Math.round(n * 10)) < 1e-3) return n.toFixed(1);
+    return n.toFixed(2);
+  };
+
+  const validRawPoints = [];
+  for (const p of allPoints) {
+    if (isEarlyLikeView) {
+      const xv = toFiniteOrNull(p.checkpoint_play);
+      const yv = toFiniteOrNull(p.checkpoint_like_rate);
+      if (xv != null && xv >= 0 && yv != null && yv >= 0) {
+        validRawPoints.push({ raw: p, xVal: xv, yVal: yv });
+      }
+    } else if (isMultMomentumView) {
+      const xv = toFiniteOrNull(p.play_mult_vs_1h);
+      const yv = toFiniteOrNull(p.online_mult_vs_1h);
+      if (xv != null && xv >= 0 && yv != null && yv >= 0) {
+        validRawPoints.push({ raw: p, xVal: xv, yVal: yv });
+      }
+    } else {
+      validRawPoints.push({
+        raw: p,
+        xVal: safeNum(p.checkpoint_play),
+        yVal: safeNum(p.checkpoint_max_online),
+      });
+    }
+  }
+
+  if (validRawPoints.length === 0) {
+    container.innerHTML =
+      '<div class="chart-empty mono">当前节点暂无足够 1h 基线/点赞样本，请切换「规模」视图</div>';
+    return;
+  }
+
   const thresholds = payload?.thresholds || {};
-  const rawHitPlay =
-    thresholds.hit_zone_min_play != null ? Number(thresholds.hit_zone_min_play) : null;
-  const hitZoneMinPlay =
-    rawHitPlay != null && Number.isFinite(rawHitPlay) && rawHitPlay >= 0 ? rawHitPlay : null;
-  const rawHitOnl =
-    thresholds.hit_zone_min_online != null ? Number(thresholds.hit_zone_min_online) : null;
-  const hitZoneMinOnline =
-    rawHitOnl != null && Number.isFinite(rawHitOnl) && rawHitOnl >= 0 ? rawHitOnl : null;
+  const toNonNegThreshold = (val) => {
+    const n = toFiniteOrNull(val);
+    return n != null && n >= 0 ? n : null;
+  };
+  const hitZoneMinPlay = toNonNegThreshold(thresholds.hit_zone_min_play);
+  const hitZoneMinOnline = toNonNegThreshold(thresholds.hit_zone_min_online);
+  const hitZoneMinPlayMult = toNonNegThreshold(thresholds.hit_zone_min_play_mult);
+  const hitZoneMinOnlineMult = toNonNegThreshold(thresholds.hit_zone_min_online_mult);
+  const hitZoneMinLikeRate = toNonNegThreshold(thresholds.hit_zone_min_like_rate);
   const onSelectVideo = typeof options.onSelectVideo === 'function' ? options.onSelectVideo : null;
 
   const tierColors = {
@@ -1989,37 +2037,54 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     const rect = container.getBoundingClientRect();
     const W = Math.max(320, Math.round(rect.width || 680));
     const H = W < 460 ? 252 : W < 680 ? 296 : 336;
-    const pad = { l: 52, r: 16, t: 12, b: 40 };
+    const pad = { l: viewMode === 'momentum' ? 54 : 52, r: 16, t: 12, b: 40 };
     const cw = Math.max(120, W - pad.l - pad.r);
     const ch = Math.max(100, H - pad.t - pad.b);
 
-    let maxPlayRaw = 1000;
-    let maxOnlRaw = 10;
-    for (const p of allPoints) {
-      const cpPlay = safeNum(p.checkpoint_play);
-      const cpOnl = safeNum(p.checkpoint_max_online);
-      if (cpPlay > maxPlayRaw) maxPlayRaw = cpPlay;
-      if (cpOnl > maxOnlRaw) maxOnlRaw = cpOnl;
+    let maxXRaw = isMultMomentumView ? 2 : 1000;
+    let maxYRaw = isMultMomentumView ? 1.5 : isEarlyLikeView ? 5 : 10;
+    for (const item of validRawPoints) {
+      if (item.xVal > maxXRaw) maxXRaw = item.xVal;
+      if (item.yVal > maxYRaw) maxYRaw = item.yVal;
     }
 
-    const xAxis = buildTightAxis(maxPlayRaw, {
+    const xAxis = buildTightAxis(maxXRaw, {
       targetTicks: W < 440 ? 4 : W < 620 ? 5 : 6,
       headroomRatio: 0.055,
       minHeadroomRatio: Math.max(0.045, 16 / cw),
       maxOvershootRatio: 1.12,
-      integerOnly: true,
+      integerOnly: !isMultMomentumView,
     });
-    const yAxis = buildTightAxis(maxOnlRaw, {
+    const yAxis = buildTightAxis(maxYRaw, {
       targetTicks: H < 270 ? 4 : 5,
       headroomRatio: 0.09,
       minHeadroomRatio: Math.max(0.075, 22 / ch),
       maxOvershootRatio: 1.17,
-      integerOnly: true,
+      integerOnly: viewMode === 'scale',
     });
     const mapX = (v) => pad.l + (safeNum(v) / xAxis.max) * cw;
     const mapY = (v) => pad.t + ch - (safeNum(v) / yAxis.max) * ch;
 
-    const plotted = allPoints.map((p, idx) => {
+    const fmtXTick = (v) => {
+      if (isMultMomentumView) return v === 0 ? '0' : `${formatDecimalTick(v)}×`;
+      return v === 0 ? '0' : formatCompactCount(v);
+    };
+    const fmtYTick = (v) => {
+      if (isEarlyLikeView) return v === 0 ? '0%' : `${formatDecimalTick(v)}%`;
+      if (isMultMomentumView) return v === 0 ? '0' : `${formatDecimalTick(v)}×`;
+      return String(v);
+    };
+    const fmtXTarget = (v) => {
+      if (isMultMomentumView) return `${Number(v).toFixed(1)}×`;
+      return formatCompactCount(v);
+    };
+    const fmtYTarget = (v) => {
+      if (isEarlyLikeView) return `${Number(v).toFixed(1)}%`;
+      if (isMultMomentumView) return `${Number(v).toFixed(2)}×`;
+      return String(Math.round(Number(v || 0)));
+    };
+
+    const plotted = validRawPoints.map(({ raw: p, xVal, yVal }, idx) => {
       const cleanPlay = safeNum(p.checkpoint_play);
       const cleanOnl = safeNum(p.checkpoint_max_online);
       return {
@@ -2029,9 +2094,11 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
         final_play: safeNum(p.final_play),
         like_rate: safeNum(p.like_rate),
         age_hours: safeNum(p.age_hours),
+        _xVal: xVal,
+        _yVal: yVal,
         _idx: idx,
-        _cx: mapX(cleanPlay),
-        _cy: mapY(cleanOnl),
+        _cx: mapX(xVal),
+        _cy: mapY(yVal),
       };
     });
     const targetPlotted = plotted.find((p) => p.is_target) || null;
@@ -2054,7 +2121,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       }
       const skipTickLabel = targetX != null && xv > 0 && Math.abs(xx - targetX) < 38;
       if (!skipTickLabel) {
-        gridMarkup += `<text x="${f2(xx)}" y="${H - pad.b + 15}" text-anchor="middle" class="bench-axis-text">${xv === 0 ? '0' : escapeText(formatCompactCount(xv))}</text>`;
+        gridMarkup += `<text x="${f2(xx)}" y="${H - pad.b + 15}" text-anchor="middle" class="bench-axis-text">${escapeText(fmtXTick(xv))}</text>`;
       }
     }
     for (const yv of yAxis.ticks) {
@@ -2064,13 +2131,35 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       }
       const skipTickLabel = targetY != null && yv > 0 && Math.abs(yy - targetY) < 17;
       if (!skipTickLabel) {
-        gridMarkup += `<text x="${pad.l - 7}" y="${f2(yy + 3.5)}" text-anchor="end" class="bench-axis-text">${yv}</text>`;
+        gridMarkup += `<text x="${pad.l - 7}" y="${f2(yy + 3.5)}" text-anchor="end" class="bench-axis-text">${escapeText(fmtYTick(yv))}</text>`;
       }
+    }
+
+    // Subtle 1.0x reference line in >1.2h momentum view ("在线反超首小时")
+    let refLabelBox = null;
+    if (isMultMomentumView && yAxis.max > 1.02) {
+      const refY = mapY(1.0);
+      const refText = '1.0× 在线反超首小时';
+      const refW = estimateSvgTextWidth(refText, 9.5) + 8;
+      const refX = W - pad.r - 5;
+      const labelAbove = refY - pad.t > 18;
+      const textY = labelAbove ? refY - 4 : refY + 12;
+      refLabelBox = {
+        x1: refX - refW,
+        y1: textY - 11,
+        x2: refX + 2,
+        y2: textY + 2,
+      };
+      gridMarkup += `
+        <line x1="${pad.l}" y1="${f2(refY)}" x2="${W - pad.r}" y2="${f2(refY)}"
+              stroke="var(--sig-cyan)" stroke-opacity="0.48" stroke-width="1" stroke-dasharray="5 3" />
+        <text x="${f2(refX)}" y="${f2(textY)}" text-anchor="end" class="bench-ref-text">${escapeText(refText)}</text>
+      `;
     }
 
     // Target coordinate pins right on the axes (Bloomberg/TradingView style precision ticks)
     if (targetPlotted) {
-      const txLbl = formatCompactCount(targetPlotted.checkpoint_play);
+      const txLbl = fmtXTarget(targetPlotted._xVal);
       const txW = Math.max(30, estimateSvgTextWidth(txLbl, 10) + 10);
       const txRectX = Math.max(pad.l, Math.min(W - pad.r - txW, targetPlotted._cx - txW / 2));
       gridMarkup += `
@@ -2080,7 +2169,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
         </g>
       `;
 
-      const tyLbl = String(Math.round(Number(targetPlotted.checkpoint_max_online || 0)));
+      const tyLbl = fmtYTarget(targetPlotted._yVal);
       const tyW = Math.max(24, estimateSvgTextWidth(tyLbl, 10) + 8);
       const tyRectY = Math.max(pad.t, Math.min(H - pad.b - 15, targetPlotted._cy - 7.5));
       gridMarkup += `
@@ -2092,28 +2181,61 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     }
 
     // Axis titles
-    gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 5}" text-anchor="middle" class="bench-axis-title">发布后 ${escapeText(hoursLabel)} 播放量</text>`;
-    gridMarkup += `<text x="12" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 12 ${f2(pad.t + ch / 2)})" class="bench-axis-title">${escapeText(hoursLabel)} 内最高在线</text>`;
+    const xAxisTitle = isMultMomentumView
+      ? `相对 1h 播放倍增 (${hoursLabel} / 1h)`
+      : isEarlyLikeView
+        ? `首小时播放底盘 (${hoursLabel})`
+        : `发布后 ${hoursLabel} 播放量`;
+    const yAxisTitle = isMultMomentumView
+      ? '相对 1h 峰值在线倍率'
+      : isEarlyLikeView
+        ? '首小时点赞率 (%)'
+        : `${hoursLabel} 内最高在线`;
+    gridMarkup += `<text x="${f2(pad.l + cw / 2)}" y="${H - 5}" text-anchor="middle" class="bench-axis-title">${escapeText(xAxisTitle)}</text>`;
+    gridMarkup += `<text x="12" y="${f2(pad.t + ch / 2)}" text-anchor="middle" transform="rotate(-90 12 ${f2(pad.t + ch / 2)})" class="bench-axis-title">${escapeText(yAxisTitle)}</text>`;
 
     // Hit threshold zone box with collision-aware badge placement
+    const zoneMinX = isMultMomentumView ? hitZoneMinPlayMult : hitZoneMinPlay;
+    const zoneMinY = isMultMomentumView
+      ? hitZoneMinOnlineMult
+      : isEarlyLikeView
+        ? hitZoneMinLikeRate
+        : hitZoneMinOnline;
     let zoneMarkup = '';
     let zoneLabelBox = null;
     if (
-      hitZoneMinPlay != null &&
-      hitZoneMinOnline != null &&
-      hitZoneMinPlay < xAxis.max &&
-      hitZoneMinOnline < yAxis.max
+      zoneMinX != null &&
+      zoneMinY != null &&
+      zoneMinX < xAxis.max &&
+      zoneMinY < yAxis.max
     ) {
-      const zx = mapX(hitZoneMinPlay);
+      const zx = mapX(zoneMinX);
       const zy = pad.t;
       const zw = Math.max(12, W - pad.r - zx);
-      const zh = Math.max(12, mapY(hitZoneMinOnline) - pad.t);
-      const zoneText =
-        zw > 275
-          ? `历史爆款 ${hoursLabel} 门槛区（≥${formatCompactCount(hitZoneMinPlay)} 播 · ≥${hitZoneMinOnline} 在线）`
-          : zw > 135
-            ? `爆款门槛 ≥${formatCompactCount(hitZoneMinPlay)} / ${hitZoneMinOnline}在线`
-            : `爆款门槛`;
+      const zh = Math.max(12, mapY(zoneMinY) - pad.t);
+      let zoneText = '爆款门槛';
+      if (isMultMomentumView) {
+        zoneText =
+          zw > 275
+            ? `破圈动量门槛区（≥${zoneMinX.toFixed(1)}× 播 · ≥${zoneMinY.toFixed(2)}× 在线）`
+            : zw > 135
+              ? `破圈区 ≥${zoneMinX.toFixed(1)}× / ${zoneMinY.toFixed(2)}×`
+              : '破圈门槛';
+      } else if (isEarlyLikeView) {
+        zoneText =
+          zw > 275
+            ? `爆款首小时门槛（≥${formatCompactCount(zoneMinX)} 播 · ≥${zoneMinY.toFixed(1)}% 赞率）`
+            : zw > 135
+              ? `爆款门槛 ≥${formatCompactCount(zoneMinX)} / ${zoneMinY.toFixed(1)}%`
+              : '爆款门槛';
+      } else {
+        zoneText =
+          zw > 275
+            ? `历史爆款 ${hoursLabel} 门槛区（≥${formatCompactCount(zoneMinX)} 播 · ≥${zoneMinY} 在线）`
+            : zw > 135
+              ? `爆款门槛 ≥${formatCompactCount(zoneMinX)} / ${zoneMinY}在线`
+              : '爆款门槛';
+      }
       const zLblW = Math.max(0, Math.min(zw - 12, estimateSvgTextWidth(zoneText, 10) + 12));
       const zLblH = 17;
       const showZoneBadge = zw >= 36 && zLblW >= 24;
@@ -2166,10 +2288,20 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
     // Choose up to 4 representative callouts (target + top 2 hits + closest peer)
     const calloutItems = [];
     if (targetPlotted) {
-      const targetTag = targetPlotted.reached_checkpoint
-        ? `★ 当前稿件 · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`
-        : `★ 当前(${targetPlotted.age_hours}h) · ${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`;
-      calloutItems.push({ pt: targetPlotted, text: targetTag, isTarget: true });
+      const targetPrefix = targetPlotted.reached_checkpoint
+        ? '★ 当前稿件'
+        : `★ 当前(${targetPlotted.age_hours}h)`;
+      let targetMetricsTag = `${formatCompactCount(targetPlotted.checkpoint_play)} / 在线${targetPlotted.checkpoint_max_online}`;
+      if (isMultMomentumView) {
+        targetMetricsTag = `${targetPlotted._xVal.toFixed(1)}×播 / ${targetPlotted._yVal.toFixed(2)}×在线`;
+      } else if (isEarlyLikeView) {
+        targetMetricsTag = `${formatCompactCount(targetPlotted._xVal)} / 赞率${targetPlotted._yVal.toFixed(1)}%`;
+      }
+      calloutItems.push({
+        pt: targetPlotted,
+        text: `${targetPrefix} · ${targetMetricsTag}`,
+        isTarget: true,
+      });
     }
 
     const peerPlotted = plotted.filter((p) => !p.is_target);
@@ -2225,6 +2357,9 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
         x2: zoneLabelBox.x2 + 3,
         y2: zoneLabelBox.y2 + 3,
       });
+    }
+    if (refLabelBox) {
+      placedBoxes.push(refLabelBox);
     }
 
     const overlaps = (box) => {
@@ -2375,9 +2510,14 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
       }
     }
 
+    const svgAriaLabel =
+      viewMode === 'momentum'
+        ? '破圈动量对标散点图'
+        : '同龄起量位置对标散点图';
+
     container.innerHTML = `
       <div class="bench-canvas-wrap">
-        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="同龄起量位置对标散点图">
+        <svg class="bench-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="${escapeText(svgAriaLabel)}">
           <g class="bench-grid-layer">${gridMarkup}</g>
           <g class="bench-zone-layer">${zoneMarkup}</g>
           <g class="bench-crosshair-layer" style="display:none">
@@ -2448,7 +2588,52 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
         ? tierLabelMap[pt.tier]
         : '';
       const cpLabel = pt.reached_checkpoint ? `${hoursLabel}` : `${pt.checkpoint_actual_hours}h`;
-      const finalLabel = pt.play_count_7d != null && pt.age_hours >= 168 ? '7日播放' : '累计播放';
+      const finalLabel = pt.play_count_7d != null && pt.age_hours >= 168 ? '7日播放' : '累计终播';
+      const cpLikeRate = toFiniteOrNull(pt.checkpoint_like_rate);
+      const overallLikeRate = toFiniteOrNull(pt.like_rate);
+      const playMult = toFiniteOrNull(pt.play_mult_vs_1h);
+      const onlMult = toFiniteOrNull(pt.online_mult_vs_1h);
+      const mlrRet = toFiniteOrNull(pt.mlr_1_4h_retention);
+      const fc = pt.is_target && payload?.forecast ? payload.forecast : null;
+
+      const hudRows = [
+        `<span>${escapeText(cpLabel)} 累计播放</span><strong>${safeNum(pt.checkpoint_play).toLocaleString('zh-CN')}</strong>`,
+        `<span>${escapeText(cpLabel)} 最高在线</span><strong>${safeNum(pt.checkpoint_max_online).toLocaleString('zh-CN')}</strong>`,
+      ];
+
+      if (cpLikeRate != null) {
+        hudRows.push(`<span>${escapeText(cpLabel)} 点赞率</span><strong>${cpLikeRate.toFixed(1)}%</strong>`);
+      } else if (overallLikeRate != null) {
+        hudRows.push(`<span>点赞率</span><strong>${overallLikeRate.toFixed(1)}%</strong>`);
+      }
+
+      if (playMult != null || onlMult != null) {
+        const multParts = [];
+        if (playMult != null) multParts.push(`${playMult.toFixed(1)}×播`);
+        if (onlMult != null) multParts.push(`${onlMult.toFixed(2)}×在线`);
+        hudRows.push(`<span>相对 1h 倍增</span><strong>${escapeText(multParts.join(' · '))}</strong>`);
+      }
+
+      if (mlrRet != null) {
+        hudRows.push(`<span>1–4h 点赞保持</span><strong>${Math.round(mlrRet * 100)}%</strong>`);
+      }
+
+      if (fc && !fc.is_settled) {
+        const p50Txt = formatCompactCount(safeNum(fc.pred_p50));
+        const probTxt = Math.round(safeNum(fc.hit_probability));
+        hudRows.push(
+          `<span>${fc.is_backtest ? '72h 回测预测' : '72h 预测中位'}</span><strong>${escapeText(p50Txt)}（爆率 ${probTxt}%）</strong>`
+        );
+        if (fc.is_backtest && safeNum(fc.actual_final_play) > 0) {
+          hudRows.push(
+            `<span>实测终播</span><strong>${safeNum(fc.actual_final_play).toLocaleString('zh-CN')}</strong>`
+          );
+        }
+      } else {
+        hudRows.push(
+          `<span>${escapeText(finalLabel)}</span><strong>${safeNum(pt.final_play).toLocaleString('zh-CN')}</strong>`
+        );
+      }
 
       hud.innerHTML = `
         <div class="bench-hud-head">
@@ -2457,10 +2642,7 @@ export function renderLaunchBenchmarkChart(container, payload, options = {}) {
         </div>
         <div class="bench-hud-title">${escapeText(pt.title)}</div>
         <div class="bench-hud-grid mono">
-          <span>${escapeText(cpLabel)} 播放</span><strong>${safeNum(pt.checkpoint_play).toLocaleString('zh-CN')}</strong>
-          <span>${escapeText(cpLabel)} 最高在线</span><strong>${safeNum(pt.checkpoint_max_online).toLocaleString('zh-CN')}</strong>
-          <span>${escapeText(finalLabel)}</span><strong>${safeNum(pt.final_play).toLocaleString('zh-CN')}</strong>
-          <span>点赞率</span><strong>${safeNum(pt.like_rate).toFixed(1)}%</strong>
+          ${hudRows.join('')}
         </div>
         ${!pt.is_target && onSelectVideo ? '<div class="bench-hud-hint mono">点击切换到该视频趋势 ↗</div>' : ''}
       `;

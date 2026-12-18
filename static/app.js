@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261213b";
+} from "./charts.js?v=20261218a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261213b";
+} from "./motion.js?v=20261218a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -29,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261213b";
+} from "./cache-store.js?v=20261218a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -37,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261213b").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261218a").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -168,7 +168,7 @@ const state = {
   modalAbortController: null,
   modalLoadingTimer: null,
   modalPoints: null,
-  modalBenchView: "curve",
+  modalBenchScatterView: "scale",
   modalCurveHorizon: 48,
   modalBenchHours: null,
   modalBenchReqSeq: 0,
@@ -4349,37 +4349,67 @@ function formatBenchPlayLabel(value) {
   return String(Math.round(n));
 }
 
+function toBenchFinite(val) {
+  if (val == null || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function getBenchStageTone(code) {
+  if (code === "private_base") return "is-cyan";
+  if (code === "gate1_probe" || code === "gate2_push") return "is-mid";
+  if (code === "gate3_breakout") return "is-hit";
+  return "is-low";
+}
+
+function getBenchConfidenceTone(level) {
+  if (level === "very_high") return "is-hit";
+  if (level === "high") return "is-cyan";
+  if (level === "medium") return "is-mid";
+  return "is-low";
+}
+
 function syncModalBenchmarkControls(payload = null) {
   const group = document.getElementById("modalBenchmarkHoursGroup");
   const sameAgeBtn = document.getElementById("btnBenchSameAge");
-  if (!group) return;
+  if (group) {
+    const ageH = Number(payload?.target_age_hours ?? 0);
+    const canSameAge =
+      Boolean(payload?.target_has_birth_tracking) && Number.isFinite(ageH) && ageH > 0 && ageH < 72;
+    const effectiveHours = Number(payload?.hours ?? (state.modalBenchHours ?? 24));
+    const isSameAgeActive =
+      state.modalBenchHours === null
+        ? payload?.mode === "same_age" || (canSameAge && ageH < 48)
+        : false;
 
-  const ageH = Number(payload?.target_age_hours ?? 0);
-  const canSameAge =
-    Boolean(payload?.target_has_birth_tracking) && Number.isFinite(ageH) && ageH > 0 && ageH < 72;
-  const effectiveHours = Number(payload?.hours ?? (state.modalBenchHours ?? 24));
-  const isSameAgeActive =
-    state.modalBenchHours === null
-      ? payload?.mode === "same_age" || (canSameAge && ageH < 48)
-      : false;
-
-  if (sameAgeBtn) {
-    sameAgeBtn.classList.toggle("hidden", !canSameAge);
-    if (canSameAge) {
-      const clampedAge = Math.max(0.5, Number(ageH.toFixed(1)));
-      sameAgeBtn.textContent = `同龄 ${clampedAge}h`;
-    } else {
-      sameAgeBtn.textContent = "同龄";
+    if (sameAgeBtn) {
+      sameAgeBtn.classList.toggle("hidden", !canSameAge);
+      if (canSameAge) {
+        const clampedAge = Math.max(0.5, Number(ageH.toFixed(1)));
+        sameAgeBtn.textContent = `同龄 ${clampedAge}h`;
+      } else {
+        sameAgeBtn.textContent = "同龄";
+      }
+      sameAgeBtn.classList.toggle("active", isSameAgeActive && canSameAge);
+      sameAgeBtn.setAttribute("aria-pressed", String(isSameAgeActive && canSameAge));
     }
-    sameAgeBtn.classList.toggle("active", isSameAgeActive && canSameAge);
-    sameAgeBtn.setAttribute("aria-pressed", String(isSameAgeActive && canSameAge));
+
+    for (const btn of group.querySelectorAll(".bench-hour-btn[data-bench-hours]")) {
+      const h = Number(btn.dataset.benchHours || 0);
+      const active = !isSameAgeActive && Math.abs(h - effectiveHours) < 0.05;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
   }
 
-  for (const btn of group.querySelectorAll(".bench-hour-btn[data-bench-hours]")) {
-    const h = Number(btn.dataset.benchHours || 0);
-    const active = !isSameAgeActive && Math.abs(h - effectiveHours) < 0.05;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-pressed", String(active));
+  const viewGroup = document.getElementById("modalBenchmarkViewGroup");
+  if (viewGroup) {
+    const activeView = state.modalBenchScatterView === "momentum" ? "momentum" : "scale";
+    for (const btn of viewGroup.querySelectorAll(".bench-hour-btn[data-bench-scatter-view]")) {
+      const active = btn.dataset.benchScatterView === activeView;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
   }
 }
 
@@ -4432,6 +4462,24 @@ function renderModalBenchmarkLegend(payload) {
   items.push(
     `<span class="bench-legend-item"><span class="bench-dot-swatch is-low"></span><span>${escapeHtml(lowLbl)} (${Number(s.low_count || 0)})</span></span>`
   );
+
+  if (state.modalBenchScatterView === "momentum") {
+    const h = Number(payload.hours || 0);
+    const isEarly = h <= 1.2;
+    const peers = Array.isArray(payload.peers) ? payload.peers : [];
+    const validPeers = peers.filter((p) =>
+      isEarly
+        ? toBenchFinite(p.checkpoint_like_rate) != null
+        : toBenchFinite(p.play_mult_vs_1h) != null && toBenchFinite(p.online_mult_vs_1h) != null
+    ).length;
+    const axisDesc = isEarly ? "动量轴：首小时播放 × 点赞率" : "动量轴：相对1h倍增 × 在线反超";
+    const sampleDesc =
+      peers.length > 0 && validPeers < peers.length
+        ? ` · 有效样本 ${validPeers}/${peers.length}`
+        : "";
+    items.push(`<span class="bench-legend-mode mono">${escapeHtml(axisDesc + sampleDesc)}</span>`);
+  }
+
   legendEl.innerHTML = items.join("");
 }
 
@@ -4449,6 +4497,7 @@ function renderModalBenchmarkHeader(payload) {
   const peerDays = Number(payload.peer_days ?? 90);
   const scopeLabel =
     peerDays === 90 ? "近3个月" : peerDays > 0 ? `近${peerDays}天` : "全部";
+  const stage = payload.stage || null;
   if (titleEl) {
     titleEl.textContent = `发布后 ${h}h 起量位置对标`;
   }
@@ -4467,7 +4516,14 @@ function renderModalBenchmarkHeader(payload) {
         `播放超过 ${Math.round(payload.summary.play_percentile)}% · 在线超过 ${Math.round(payload.summary.online_percentile)}%`
       );
     }
-    metaEl.textContent = parts.join(" · ");
+    const metaText = parts.join(" · ");
+    if (stage?.label) {
+      const stageTone = getBenchStageTone(stage.code);
+      const stageTxt = stage.window ? `${stage.label} · ${stage.window}` : stage.label;
+      metaEl.innerHTML = `<span class="bench-stage-pill ${stageTone} mono">${escapeHtml(stageTxt)}</span><span>${escapeHtml(metaText)}</span>`;
+    } else {
+      metaEl.textContent = metaText;
+    }
   }
 }
 
@@ -4492,10 +4548,17 @@ function renderModalBenchmarkRail(payload) {
 
   const h = Number(payload.hours || 24);
   const hoursLabel = `${h}h`;
+  const viewMode = state.modalBenchScatterView === "momentum" ? "momentum" : "scale";
+  const stage = payload.stage || null;
+  const stageCode = stage?.code || "";
+  const stageTone = getBenchStageTone(stageCode);
   const t = payload.thresholds || {};
   const s = payload.summary || {};
-  const hitMinPlay = t.hit_zone_min_play != null ? Number(t.hit_zone_min_play) : null;
-  const hitMinOnl = t.hit_zone_min_online != null ? Number(t.hit_zone_min_online) : null;
+  const hitMinPlay = toBenchFinite(t.hit_zone_min_play);
+  const hitMinOnl = toBenchFinite(t.hit_zone_min_online);
+  const hitMinPlayMult = toBenchFinite(t.hit_zone_min_play_mult);
+  const hitMinOnlMult = toBenchFinite(t.hit_zone_min_online_mult);
+  const hitMinLikeRate = toBenchFinite(t.hit_zone_min_like_rate);
   const playPct = s.play_percentile != null ? Math.round(Number(s.play_percentile)) : null;
   const onlPct = s.online_percentile != null ? Math.round(Number(s.online_percentile)) : null;
 
@@ -4504,6 +4567,9 @@ function renderModalBenchmarkRail(payload) {
   if (!target) {
     verdictText = "仅展示历史分布";
     verdictTone = "is-low";
+  } else if (stageCode === "private_base") {
+    verdictText = "私域基线观察";
+    verdictTone = "is-cyan";
   } else if (!target.reached_checkpoint) {
     verdictText = `观测中 · 已发 ${target.age_hours}h`;
     verdictTone = "is-cyan";
@@ -4529,6 +4595,7 @@ function renderModalBenchmarkRail(payload) {
   }
 
   let statusBodyHtml = "";
+  let gateMetricsHtml = "";
   if (target) {
     const cpLabel = target.reached_checkpoint ? hoursLabel : `${target.checkpoint_actual_hours}h`;
     const playBarPct = playPct != null ? Math.max(4, Math.min(100, playPct)) : 0;
@@ -4565,16 +4632,190 @@ function renderModalBenchmarkRail(payload) {
         </div>
       </div>
     `;
+
+    // Gate-passage momentum summary chips (up to 3)
+    const gateChips = [];
+    const playMult = toBenchFinite(target.play_mult_vs_1h);
+    const onlMult = toBenchFinite(target.online_mult_vs_1h);
+    const mlrRet = toBenchFinite(target.mlr_1_4h_retention);
+    const cpLikeRate = toBenchFinite(target.checkpoint_like_rate);
+    const velPerH = toBenchFinite(target.recent_vel_per_hour);
+
+    if (playMult != null) {
+      const tone =
+        hitMinPlayMult != null && playMult >= hitMinPlayMult
+          ? "is-hit"
+          : playMult >= 2.0
+            ? "is-mid"
+            : "";
+      gateChips.push({
+        label: "相对1h倍增",
+        val: `${playMult.toFixed(1)}×`,
+        tone,
+      });
+    }
+    if (onlMult != null) {
+      const tone = onlMult >= 1.0 ? "is-hit" : "is-low";
+      gateChips.push({
+        label: "在线反超",
+        val: `${onlMult.toFixed(2)}×`,
+        tone,
+      });
+    }
+    if (mlrRet != null) {
+      const retPct = Math.round(mlrRet * 100);
+      const tone = retPct >= 90 ? "is-hit" : retPct >= 70 ? "is-mid" : "is-warn";
+      gateChips.push({
+        label: "1–4h点赞保持",
+        val: `${retPct}%`,
+        tone,
+      });
+    } else if (cpLikeRate != null) {
+      const tone =
+        hitMinLikeRate != null && cpLikeRate >= hitMinLikeRate ? "is-hit" : "";
+      gateChips.push({
+        label: "节点点赞率",
+        val: `${cpLikeRate.toFixed(1)}%`,
+        tone,
+      });
+    }
+    if (gateChips.length < 2 && velPerH != null && velPerH > 0) {
+      gateChips.push({
+        label: "当前增速",
+        val: `${formatBenchPlayLabel(velPerH)}/h`,
+        tone: "is-cyan",
+      });
+    }
+    if (gateChips.length > 0) {
+      const colsCls = gateChips.length === 2 ? "is-cols-2" : "is-cols-3";
+      gateMetricsHtml = `
+        <div class="bench-gate-metrics ${colsCls} mono">
+          ${gateChips
+            .slice(0, 3)
+            .map(
+              (c) => `
+                <div class="bench-gate-chip ${c.tone}">
+                  <span class="bench-gate-label">${escapeHtml(c.label)}</span>
+                  <strong class="bench-gate-val">${escapeHtml(c.val)}</strong>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+      `;
+    }
   } else {
     statusBodyHtml = `<p class="bench-rail-empty-note">当前稿件早于本号监控起点，右侧为近期历史稿件在 ${escapeHtml(hoursLabel)} 节点的起量标杆。</p>`;
   }
 
-  const thresholdHtml =
-    hitMinPlay != null && hitMinOnl != null
-      ? `<div class="bench-rail-threshold mono"><span>爆款门槛</span><strong>≥${escapeHtml(formatBenchPlayLabel(hitMinPlay))} 播 · ≥${hitMinOnl} 在线</strong></div>`
-      : "";
+  const stageHintHtml = stage?.hint
+    ? `<p class="bench-stage-hint">${escapeHtml(stage.hint)}</p>`
+    : "";
 
-  // Select up to 4 most informative peers: nearest to target + top final-play hits/peers
+  let thresholdHtml = "";
+  if (viewMode === "momentum" && h <= 1.2 && hitMinPlay != null && hitMinLikeRate != null) {
+    thresholdHtml = `<div class="bench-rail-threshold mono"><span>${stageCode === "private_base" ? "历史1h参考" : "首小时门槛"}</span><strong>≥${escapeHtml(formatBenchPlayLabel(hitMinPlay))} 播 · ≥${hitMinLikeRate.toFixed(1)}% 赞率</strong></div>`;
+  } else if (
+    viewMode === "momentum" &&
+    h > 1.2 &&
+    hitMinPlayMult != null &&
+    hitMinOnlMult != null
+  ) {
+    thresholdHtml = `<div class="bench-rail-threshold mono"><span>破圈动量门槛</span><strong>≥${hitMinPlayMult.toFixed(1)}× 播 · ≥${hitMinOnlMult.toFixed(2)}× 在线</strong></div>`;
+  } else if (hitMinPlay != null && hitMinOnl != null) {
+    thresholdHtml = `<div class="bench-rail-threshold mono"><span>${stageCode === "private_base" ? "历史1h参考" : "爆款门槛"}</span><strong>≥${escapeHtml(formatBenchPlayLabel(hitMinPlay))} 播 · ≥${hitMinOnl} 在线</strong></div>`;
+  }
+
+  // Section 2: Calibrated stage-aware 72h play forecast & hit-probability panel
+  let forecastSectionHtml = "";
+  const fc = payload.forecast || null;
+  if (fc && typeof fc === "object") {
+    const isSettled = Boolean(fc.is_settled);
+    const isBacktest = Boolean(fc.is_backtest) && !isSettled;
+    const fcTitle = isSettled ? "72h 结算实测" : isBacktest ? "72h 回测预测" : "72h 终播预测";
+    const confScore = Math.max(0, Math.min(100, Math.round(Number(fc.confidence_score || 0))));
+    const confLabel = fc.confidence_label || "置信度";
+    const confTone = getBenchConfidenceTone(fc.confidence_level);
+    const p25 = Math.max(0, Number(fc.pred_p25 || 0));
+    const p50 = Math.max(0, Number(fc.pred_p50 || 0));
+    const p75 = Math.max(p50, Number(fc.pred_p75 || 0));
+    const actualFinal = Math.max(0, Number(fc.actual_final_play || 0));
+    const hitThresh = Math.max(0, Number(fc.hit_play_threshold || t.hit_play || 0));
+    const hitProb = Math.max(0, Math.min(100, Math.round(Number(fc.hit_probability || 0))));
+    const hitProbTone = hitProb >= 60 ? "is-hit" : hitProb >= 30 ? "is-mid" : "is-low";
+
+    const primaryVal = isSettled && actualFinal > 0 ? actualFinal : p50;
+    const rangeMax = Math.max(1, p75, hitThresh, isBacktest ? actualFinal : 0) * 1.12;
+    const toPct = (v) => Math.max(0, Math.min(100, (Math.max(0, v) / rangeMax) * 100));
+    const bandLeft = toPct(Math.min(p25, p75));
+    const bandRight = toPct(Math.max(p25, p75));
+    const bandWidth = Math.max(3, bandRight - bandLeft);
+    const p50Pct = toPct(p50);
+    const hitPct = hitThresh > 0 ? toPct(hitThresh) : null;
+    const actualPct = isBacktest && actualFinal > 0 ? toPct(actualFinal) : null;
+
+    const signals = Array.isArray(fc.signals) ? fc.signals.slice(0, 4) : [];
+    const signalsHtml =
+      signals.length > 0
+        ? `
+          <div class="bench-signal-list">
+            ${signals
+              .map((sig) => {
+                const dir = sig?.direction === "up" ? "up" : sig?.direction === "down" ? "down" : "neutral";
+                const arrow = dir === "up" ? "↑" : dir === "down" ? "↓" : "·";
+                const lbl = String(sig?.label || "").trim();
+                const det = String(sig?.detail || "").trim();
+                const display = det || lbl;
+                const fullTip = lbl && det && lbl !== det ? `${lbl}：${det}` : display;
+                return `<span class="bench-signal-chip is-${dir} mono" title="${escapeHtml(fullTip)}"><span class="bench-signal-arrow">${arrow}</span><span>${escapeHtml(display)}</span></span>`;
+              })
+              .join("")}
+          </div>
+        `
+        : "";
+
+    forecastSectionHtml = `
+      <div class="bench-rail-section bench-rail-forecast">
+        <div class="bench-rail-head">
+          <span class="bench-rail-kicker mono">${escapeHtml(fcTitle)}</span>
+          <span class="bench-verdict-badge ${confTone} mono" title="基于 ${Number(fc.peer_train_count || 0)} 支历史样本校准">${escapeHtml(confLabel)} ${confScore}%</span>
+        </div>
+        <div class="bench-forecast-hero">
+          <strong class="bench-forecast-p50 mono" title="${Math.round(primaryVal).toLocaleString("zh-CN")}">${escapeHtml(formatBenchPlayLabel(primaryVal))}</strong>
+          <span class="bench-hit-prob-pill ${hitProbTone} mono">冲爆概率 ${hitProb}%</span>
+          ${
+            isBacktest && actualFinal > 0
+              ? `<span class="bench-forecast-actual mono" title="实测终播 ${Math.round(actualFinal).toLocaleString("zh-CN")}">实测 <strong>${escapeHtml(formatBenchPlayLabel(actualFinal))}</strong></span>`
+              : ""
+          }
+        </div>
+        <div class="bench-forecast-range">
+          <div class="bench-forecast-track" aria-hidden="true">
+            <span class="bench-forecast-band" style="left:${bandLeft.toFixed(1)}%;width:${bandWidth.toFixed(1)}%"></span>
+            <span class="bench-forecast-p50-tick" style="left:${p50Pct.toFixed(1)}%"></span>
+            ${
+              hitPct != null
+                ? `<span class="bench-forecast-hit-line" style="left:${hitPct.toFixed(1)}%" title="爆款门槛 ${escapeHtml(formatBenchPlayLabel(hitThresh))}"></span>`
+                : ""
+            }
+            ${
+              actualPct != null
+                ? `<span class="bench-forecast-actual-mark" style="left:${actualPct.toFixed(1)}%" title="实测终播 ${escapeHtml(formatBenchPlayLabel(actualFinal))}"></span>`
+                : ""
+            }
+          </div>
+          <div class="bench-forecast-range-meta mono">
+            <span>P25 ${escapeHtml(formatBenchPlayLabel(p25))} – P75 ${escapeHtml(formatBenchPlayLabel(p75))}</span>
+            ${hitThresh > 0 ? `<span class="is-hit-thresh">爆款线 ${escapeHtml(formatBenchPlayLabel(hitThresh))}</span>` : ""}
+          </div>
+        </div>
+        ${signalsHtml}
+      </div>
+    `;
+  }
+
+  // Section 3: Select up to 3–4 most informative peers (nearest to target + top final-play hits/peers)
+  const maxPeers = fc ? 3 : 4;
   const featured = [];
   const used = new Set();
   if (target && peers.length > 0) {
@@ -4609,7 +4850,7 @@ function renderModalBenchmarkRail(payload) {
   const byFinalDesc = [...peers].sort((a, b) => Number(b.final_play || 0) - Number(a.final_play || 0));
   let hitRank = 0;
   for (const p of byFinalDesc) {
-    if (featured.length >= 4) break;
+    if (featured.length >= maxPeers) break;
     if (used.has(p.bvid)) continue;
     used.add(p.bvid);
     if (p.tier === "hit") {
@@ -4627,6 +4868,15 @@ function renderModalBenchmarkRail(payload) {
       const cpPlay = formatBenchPlayLabel(peer.checkpoint_play || 0);
       const cpOnl = Number(peer.checkpoint_max_online || 0).toLocaleString("zh-CN");
       const finalPlay = formatBenchPlayLabel(peer.final_play || 0);
+      const pm = toBenchFinite(peer.play_mult_vs_1h);
+      const om = toBenchFinite(peer.online_mult_vs_1h);
+      const clr = toBenchFinite(peer.checkpoint_like_rate);
+      let leftMetric = `${hoursLabel} ${cpPlay} · ${cpOnl}在线`;
+      if (viewMode === "momentum" && h > 1.2 && pm != null && om != null) {
+        leftMetric = `${pm.toFixed(1)}×播 · ${om.toFixed(2)}×在线`;
+      } else if (viewMode === "momentum" && h <= 1.2 && clr != null) {
+        leftMetric = `${cpPlay} · 赞率 ${clr.toFixed(1)}%`;
+      }
       return `
         <button type="button" class="bench-peer-row" data-bvid="${escapeHtml(peer.bvid || "")}" data-title="${escapeHtml(peer.title || "")}">
           <div class="bench-peer-top">
@@ -4635,7 +4885,7 @@ function renderModalBenchmarkRail(payload) {
             <span class="bench-peer-title">${escapeHtml(peer.title || peer.bvid || "")}</span>
           </div>
           <div class="bench-peer-metrics mono">
-            <span>${escapeHtml(hoursLabel)} ${escapeHtml(cpPlay)} · ${escapeHtml(cpOnl)}在线</span>
+            <span>${escapeHtml(leftMetric)}</span>
             <strong class="bench-peer-final">终播 ${escapeHtml(finalPlay)}</strong>
           </div>
         </button>
@@ -4646,12 +4896,18 @@ function renderModalBenchmarkRail(payload) {
   railEl.innerHTML = `
     <div class="bench-rail-section bench-rail-summary">
       <div class="bench-rail-head">
-        <span class="bench-rail-kicker mono">当前站位</span>
+        <div class="bench-rail-title-cluster">
+          <span class="bench-rail-kicker mono">${stage?.label ? escapeHtml(stage.label) : "当前站位"}</span>
+          ${stage?.window ? `<span class="bench-stage-pill ${stageTone} mono">${escapeHtml(stage.window)}</span>` : ""}
+        </div>
         <span class="bench-verdict-badge ${verdictTone} mono">${escapeHtml(verdictText)}</span>
       </div>
+      ${stageHintHtml}
       ${statusBodyHtml}
+      ${gateMetricsHtml}
       ${thresholdHtml}
     </div>
+    ${forecastSectionHtml}
     ${
       featured.length > 0
         ? `
@@ -4715,6 +4971,7 @@ function paintModalBenchmarkPayload(payload) {
   renderModalBenchmarkLegend(payload);
   renderModalBenchmarkRail(payload);
   renderLaunchBenchmarkChart(chartEl, payload, {
+    viewMode: state.modalBenchScatterView,
     onSelectVideo: (peerBvid, peerTitle) => {
       if (peerBvid && peerBvid !== state.modalBvid) {
         openVideoModal(peerBvid, peerTitle);
@@ -8079,7 +8336,7 @@ function bindEvents(settingsValidator, accountValidator, zoneLookupValidator) {
     }
   });
 
-  // Video Modal Launch Benchmark Checkpoint Switcher (同龄 / 6h / 12h / 24h / 48h / 72h)
+  // Video Modal Launch Benchmark Checkpoint Switcher (同龄 / 1h / 3h / 6h / 12h / 24h / 72h)
   const modalBenchGroup = document.getElementById("modalBenchmarkHoursGroup");
   modalBenchGroup?.addEventListener("click", (ev) => {
     if (!(ev.target instanceof Element)) return;
@@ -8096,6 +8353,21 @@ function bindEvents(settingsValidator, accountValidator, zoneLookupValidator) {
     state.modalBenchHours = nextH;
     syncModalBenchmarkControls(state.modalBenchPayload);
     loadVideoLaunchBenchmark(state.modalBvid, nextH, { silent: false });
+  });
+
+  // Video Modal Launch Benchmark Scatter View Switcher (规模 / 动量 — local re-paint, 0 network calls)
+  const modalBenchViewGroup = document.getElementById("modalBenchmarkViewGroup");
+  modalBenchViewGroup?.addEventListener("click", (ev) => {
+    if (!(ev.target instanceof Element)) return;
+    const btn = ev.target.closest(".bench-hour-btn[data-bench-scatter-view]");
+    if (!btn) return;
+    const nextView = btn.dataset.benchScatterView === "momentum" ? "momentum" : "scale";
+    if (state.modalBenchScatterView === nextView) return;
+    state.modalBenchScatterView = nextView;
+    syncModalBenchmarkControls(state.modalBenchPayload);
+    if (state.modalBenchPayload) {
+      paintModalBenchmarkPayload(state.modalBenchPayload);
+    }
   });
 
   // Native <dialog id="videoModal"> Close & Light-Dismiss Fallback

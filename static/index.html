@@ -117,12 +117,12 @@
   </script>
   <title>B站账号实时监控</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' fill='%2307090E'/%3E%3Crect x='2.5' y='4.5' width='23' height='19' stroke='%2300E5FF' stroke-width='2'/%3E%3Cpolyline points='5.5,16 9,16 11.2,10.5 14,20 16.8,13 19,16 22.5,16' stroke='%23FF2A7A' stroke-width='2.2' stroke-linecap='square' stroke-linejoin='miter'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/tokens-layout.css?v=20261213b" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261213b" />
-  <link rel="modulepreload" href="/static/app.js?v=20261213b" />
-  <link rel="modulepreload" href="/static/cache-store.js?v=20261213b" />
-  <link rel="modulepreload" href="/static/charts.js?v=20261213b" />
-  <link rel="modulepreload" href="/static/motion.js?v=20261213b" />
+  <link rel="stylesheet" href="/static/tokens-layout.css?v=20261218a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261218a" />
+  <link rel="modulepreload" href="/static/app.js?v=20261218a" />
+  <link rel="modulepreload" href="/static/cache-store.js?v=20261218a" />
+  <link rel="modulepreload" href="/static/charts.js?v=20261218a" />
+  <link rel="modulepreload" href="/static/motion.js?v=20261218a" />
 </head>
 <body>
   <div class="studio-shell" id="studioShell">
@@ -622,13 +622,20 @@
                 <span class="muted mono modal-benchmark-meta" id="modalBenchmarkMeta">--</span>
               </div>
             </div>
-            <div class="bench-hours-group" id="modalBenchmarkHoursGroup" role="group" aria-label="起量观测时刻切换">
-              <button type="button" class="bench-hour-btn mono active" data-bench-mode="same_age" id="btnBenchSameAge" aria-pressed="true">同龄</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="6" aria-pressed="false">6h</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="12" aria-pressed="false">12h</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="24" aria-pressed="false">24h</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="48" aria-pressed="false">48h</button>
-              <button type="button" class="bench-hour-btn mono" data-bench-hours="72" aria-pressed="false">72h</button>
+            <div class="bench-toolbar-controls">
+              <div class="bench-hours-group" id="modalBenchmarkHoursGroup" role="group" aria-label="起量观测时刻切换">
+                <button type="button" class="bench-hour-btn mono active" data-bench-mode="same_age" id="btnBenchSameAge" aria-pressed="true">同龄</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="1" title="1h 私域基线" aria-pressed="false">1h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="3" title="3h 初审闸门" aria-pressed="false">3h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="6" title="6h 公域主推" aria-pressed="false">6h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="12" title="12h 次轮放量" aria-pressed="false">12h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="24" title="24h 破圈大池" aria-pressed="false">24h</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-hours="72" title="72h 结算" aria-pressed="false">72h</button>
+              </div>
+              <div class="bench-hours-group bench-view-group" id="modalBenchmarkViewGroup" role="group" aria-label="散点图视角切换">
+                <button type="button" class="bench-hour-btn mono active" data-bench-scatter-view="scale" title="规模视图：播放量 × 最高在线" aria-pressed="true">规模</button>
+                <button type="button" class="bench-hour-btn mono" data-bench-scatter-view="momentum" title="破圈动量视图" aria-pressed="false">动量</button>
+              </div>
             </div>
           </header>
           <div class="bench-stage" id="modalBenchmarkStage">
@@ -1240,6 +1247,6 @@
   <!-- HUD Toast Notifications Stack -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=20261213b"></script>
+  <script type="module" src="/static/app.js?v=20261218a"></script>
 </body>
 </html>

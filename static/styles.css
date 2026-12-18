@@ -2660,8 +2660,50 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
 }
 
 .modal-benchmark-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.bench-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.bench-stage-pill.is-cyan {
+  color: var(--sig-cyan);
+  background: var(--sig-cyan-dim);
+  border-color: var(--sig-cyan);
+}
+
+.bench-stage-pill.is-hit {
+  color: var(--sig-emerald);
+  background: var(--sig-emerald-dim);
+  border-color: var(--sig-emerald);
+}
+
+.bench-stage-pill.is-mid {
+  color: var(--sig-amber);
+  background: var(--sig-amber-dim);
+  border-color: var(--sig-amber);
+}
+
+.bench-stage-pill.is-low {
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
 }
 
 .bench-hours-group {
@@ -2818,9 +2860,21 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
   opacity: 0.72;
 }
 
+.bench-legend-mode {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  color: var(--sig-cyan);
+  background: var(--sig-cyan-dim);
+  border: 1px solid var(--sig-cyan);
+  white-space: nowrap;
+}
+
 .bench-stage {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 284px;
+  grid-template-columns: minmax(0, 1fr) 312px;
   align-items: stretch;
   background: var(--bg-surface);
 }
@@ -2877,6 +2931,22 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.bench-rail-title-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.bench-stage-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  padding-left: 8px;
+  border-left: 2px solid var(--sig-cyan);
 }
 
 .bench-rail-kicker {
@@ -3024,6 +3094,259 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
   color: var(--text-secondary);
 }
 
+.bench-gate-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.bench-gate-metrics.is-cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.bench-gate-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-grid);
+  min-width: 0;
+}
+
+.bench-gate-label {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bench-gate-val {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.bench-gate-chip.is-hit {
+  border-color: var(--sig-emerald);
+  background: var(--sig-emerald-dim);
+}
+
+.bench-gate-chip.is-hit .bench-gate-val {
+  color: var(--sig-emerald);
+}
+
+.bench-gate-chip.is-mid {
+  border-color: var(--sig-amber);
+  background: var(--sig-amber-dim);
+}
+
+.bench-gate-chip.is-mid .bench-gate-val {
+  color: var(--sig-amber);
+}
+
+.bench-gate-chip.is-warn {
+  border-color: var(--sig-pink);
+  background: var(--sig-pink-dim);
+}
+
+.bench-gate-chip.is-warn .bench-gate-val {
+  color: var(--sig-pink);
+}
+
+.bench-gate-chip.is-cyan {
+  border-color: var(--sig-cyan);
+  background: var(--sig-cyan-dim);
+}
+
+.bench-gate-chip.is-cyan .bench-gate-val {
+  color: var(--sig-cyan);
+}
+
+.bench-rail-forecast {
+  background: var(--bg-panel);
+}
+
+.bench-forecast-hero {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.bench-forecast-p50 {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+.bench-hit-prob-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  line-height: 1.25;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.bench-hit-prob-pill.is-hit {
+  color: var(--sig-emerald);
+  background: var(--sig-emerald-dim);
+  border-color: var(--sig-emerald);
+}
+
+.bench-hit-prob-pill.is-mid {
+  color: var(--sig-amber);
+  background: var(--sig-amber-dim);
+  border-color: var(--sig-amber);
+}
+
+.bench-hit-prob-pill.is-low {
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+}
+
+.bench-forecast-actual {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.bench-forecast-actual strong {
+  color: var(--sig-pink);
+  font-weight: 600;
+}
+
+.bench-forecast-range {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.bench-forecast-track {
+  position: relative;
+  width: 100%;
+  height: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-grid);
+}
+
+.bench-forecast-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--sig-cyan-dim);
+  border-left: 1px solid var(--sig-cyan);
+  border-right: 1px solid var(--sig-cyan);
+}
+
+.bench-forecast-p50-tick {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--sig-cyan);
+  z-index: 2;
+}
+
+.bench-forecast-hit-line {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--sig-emerald);
+  z-index: 3;
+}
+
+.bench-forecast-actual-mark {
+  position: absolute;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-left: -3px;
+  margin-top: -3px;
+  background: var(--sig-pink);
+  border: 1px solid var(--bg-surface);
+  transform: rotate(45deg);
+  z-index: 4;
+}
+
+.bench-forecast-range-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bench-forecast-range-meta .is-hit-thresh {
+  color: var(--sig-emerald);
+  font-weight: 600;
+}
+
+.bench-signal-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.bench-signal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-grid);
+  color: var(--text-secondary);
+}
+
+.bench-signal-chip > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bench-signal-arrow {
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.bench-signal-chip.is-up {
+  color: var(--sig-emerald);
+  background: var(--sig-emerald-dim);
+  border-color: var(--sig-emerald);
+}
+
+.bench-signal-chip.is-down {
+  color: var(--sig-pink);
+  background: var(--sig-pink-dim);
+  border-color: var(--sig-pink);
+}
+
+.bench-signal-chip.is-neutral {
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border-color: var(--line-strong);
+}
+
 .bench-peer-list {
   display: flex;
   flex-direction: column;
@@ -3140,6 +3463,12 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
     border-top: 0;
     border-left: 1px solid var(--line-subtle);
   }
+
+  .bench-insight-rail:has(.bench-rail-forecast) .bench-rail-peers {
+    grid-column: 1 / -1;
+    border-left: 0;
+    border-top: 1px solid var(--line-subtle);
+  }
 }
 
 @container telemetry-modal (inline-size < 560px) {
@@ -3190,6 +3519,14 @@ dialog.telemetry-drawer[open][data-closing]::backdrop {
   font-size: 10px;
   font-weight: 500;
   fill: var(--sig-emerald);
+}
+
+.bench-ref-text {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  fill: var(--sig-cyan);
+  opacity: 0.85;
 }
 
 .bench-callout-target {
