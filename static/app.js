@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261219a";
+} from "./charts.js?v=20261219b";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261219a";
+} from "./motion.js?v=20261219b";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -29,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261219a";
+} from "./cache-store.js?v=20261219b";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -37,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261219a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261219b").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -4765,9 +4765,12 @@ function renderModalBenchmarkRail(payload) {
                 const arrow = dir === "up" ? "↑" : dir === "down" ? "↓" : "·";
                 const lbl = String(sig?.label || "").trim();
                 const det = String(sig?.detail || "").trim();
-                const display = det || lbl;
-                const fullTip = lbl && det && lbl !== det ? `${lbl}：${det}` : display;
-                return `<span class="bench-signal-chip is-${dir} mono" title="${escapeHtml(fullTip)}"><span class="bench-signal-arrow">${arrow}</span><span>${escapeHtml(display)}</span></span>`;
+                const hasBoth = Boolean(lbl && det && lbl !== det);
+                const fullTip = hasBoth ? `${lbl}：${det}` : det || lbl;
+                if (hasBoth) {
+                  return `<div class="bench-signal-row is-${dir}" title="${escapeHtml(fullTip)}"><span class="bench-signal-key"><span class="bench-signal-arrow mono" aria-hidden="true">${arrow}</span><span>${escapeHtml(lbl)}</span></span><span class="bench-signal-val mono">${escapeHtml(det)}</span></div>`;
+                }
+                return `<div class="bench-signal-row is-${dir}" title="${escapeHtml(fullTip)}"><span class="bench-signal-key"><span class="bench-signal-arrow mono" aria-hidden="true">${arrow}</span><span>${escapeHtml(det || lbl)}</span></span></div>`;
               })
               .join("")}
           </div>
@@ -4777,17 +4780,22 @@ function renderModalBenchmarkRail(payload) {
     forecastSectionHtml = `
       <div class="bench-rail-section bench-rail-forecast">
         <div class="bench-rail-head">
-          <span class="bench-rail-kicker mono">${escapeHtml(fcTitle)}</span>
-          <span class="bench-verdict-badge ${confTone} mono" title="基于 ${Number(fc.peer_train_count || 0)} 支历史样本校准">${escapeHtml(confLabel)} ${confScore}%</span>
+          <span class="bench-rail-kicker">${escapeHtml(fcTitle)}</span>
+          <span class="bench-conf-tag ${confTone} mono" title="基于 ${Number(fc.peer_train_count || 0)} 支历史样本校准">${escapeHtml(confLabel)} ${confScore}%</span>
         </div>
         <div class="bench-forecast-hero">
-          <strong class="bench-forecast-p50 mono" title="${Math.round(primaryVal).toLocaleString("zh-CN")}">${escapeHtml(formatBenchPlayLabel(primaryVal))}</strong>
-          <span class="bench-hit-prob-pill ${hitProbTone} mono">冲爆概率 ${hitProb}%</span>
-          ${
-            isBacktest && actualFinal > 0
-              ? `<span class="bench-forecast-actual mono" title="实测终播 ${Math.round(actualFinal).toLocaleString("zh-CN")}">实测 <strong>${escapeHtml(formatBenchPlayLabel(actualFinal))}</strong></span>`
-              : ""
-          }
+          <div class="bench-forecast-primary">
+            <strong class="bench-forecast-p50 mono" title="${Math.round(primaryVal).toLocaleString("zh-CN")}">${escapeHtml(formatBenchPlayLabel(primaryVal))}</strong>
+            ${
+              isBacktest && actualFinal > 0
+                ? `<span class="bench-forecast-actual mono" title="实测终播 ${Math.round(actualFinal).toLocaleString("zh-CN")}">实测 <strong>${escapeHtml(formatBenchPlayLabel(actualFinal))}</strong></span>`
+                : ""
+            }
+          </div>
+          <div class="bench-hit-prob-stat ${hitProbTone} mono">
+            <span class="bench-hit-prob-label">冲爆概率</span>
+            <strong class="bench-hit-prob-val">${hitProb}%</strong>
+          </div>
         </div>
         <div class="bench-forecast-range">
           <div class="bench-forecast-track" aria-hidden="true">
@@ -4880,7 +4888,6 @@ function renderModalBenchmarkRail(payload) {
       return `
         <button type="button" class="bench-peer-row" data-bvid="${escapeHtml(peer.bvid || "")}" data-title="${escapeHtml(peer.title || "")}">
           <div class="bench-peer-top">
-            <span class="bench-dot-swatch is-${escapeHtml(peer.tier || "low")}"></span>
             <span class="bench-peer-tag ${tagTone} mono">${escapeHtml(tag)}</span>
             <span class="bench-peer-title">${escapeHtml(peer.title || peer.bvid || "")}</span>
           </div>
@@ -4895,14 +4902,16 @@ function renderModalBenchmarkRail(payload) {
 
   railEl.innerHTML = `
     <div class="bench-rail-section bench-rail-summary">
-      <div class="bench-rail-head">
-        <div class="bench-rail-title-cluster">
-          <span class="bench-rail-kicker mono">${stage?.label ? escapeHtml(stage.label) : "当前站位"}</span>
-          ${stage?.window ? `<span class="bench-stage-pill ${stageTone} mono">${escapeHtml(stage.window)}</span>` : ""}
+      <div class="bench-rail-header-block">
+        <div class="bench-rail-head">
+          <div class="bench-rail-title-cluster">
+            <span class="bench-rail-kicker">${stage?.label ? escapeHtml(stage.label) : "当前站位"}</span>
+            ${stage?.window ? `<span class="bench-stage-window mono">${escapeHtml(stage.window)}</span>` : ""}
+          </div>
+          <span class="bench-verdict-badge ${verdictTone} mono">${escapeHtml(verdictText)}</span>
         </div>
-        <span class="bench-verdict-badge ${verdictTone} mono">${escapeHtml(verdictText)}</span>
+        ${stageHintHtml}
       </div>
-      ${stageHintHtml}
       ${statusBodyHtml}
       ${gateMetricsHtml}
       ${thresholdHtml}
@@ -4913,7 +4922,7 @@ function renderModalBenchmarkRail(payload) {
         ? `
       <div class="bench-rail-section bench-rail-peers">
         <div class="bench-rail-head">
-          <span class="bench-rail-kicker mono">关键对标稿件</span>
+          <span class="bench-rail-kicker">关键对标稿件</span>
           <span class="bench-rail-hint mono">悬停联动 · 点击切入</span>
         </div>
         <div class="bench-peer-list">${peerRowsHtml}</div>
