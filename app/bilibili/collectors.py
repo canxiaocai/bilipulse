@@ -9,7 +9,12 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.bilibili.client import BilibiliAPIError, BilibiliClient
-from app.database import FAST_ONLINE_THRESHOLD, FAST_PLAY_RATE_THRESHOLD, Database
+from app.database import (
+    FAST_ONLINE_THRESHOLD,
+    FAST_PLAY_RATE_THRESHOLD,
+    Database,
+    reconcile_live_online_snapshot,
+)
 from app.earnings import get_active_campaign_window, is_earnings_owner_uid
 from app.events import LiveEventBus
 
@@ -1176,7 +1181,7 @@ class AllVideosOnlineCollector(BaseCollector):
             carryover = sum(
                 max(0, int(v.get("last_online_count") or 0))
                 for v in cached_videos
-                if v["bvid"] not in succeeded_bvids
+                if v["bvid"] not in succeeded_bvids and v["bvid"] not in online_backoff_bvids
             )
             ctx.video_online_items = succeeded_items
             ctx.videos_succeeded = len(succeeded_items)
@@ -1689,10 +1694,40 @@ class CrawlService:
                             await asyncio.to_thread(
                                 self.db.insert_video_pulse, uid, succeeded_items
                             )
-                        if (succeeded_items or stat_updates) and hasattr(
-                            self.db, "warm_uid_video_cache"
-                        ):
-                            await asyncio.to_thread(self.db.warm_uid_video_cache, uid)
+
+                        pulse_online_payload: dict[str, Any] = {}
+                        if succeeded_items or stat_updates or online_backoff_bvids:
+                            def _warm_and_summarize_pulse() -> dict[str, Any]:
+                                if hasattr(self.db, "warm_uid_video_cache"):
+                                    self.db.warm_uid_video_cache(uid)
+                                if not (succeeded_items or online_backoff_bvids):
+                                    return {}
+                                if not hasattr(self.db, "get_uid_live_online_summary"):
+                                    return {}
+                                latest_snap, prev_snap = self.db.get_latest_two_snapshots(uid)
+                                if latest_snap is None:
+                                    return {}
+                                live_sum, max_ep, max_iso = self.db.get_uid_live_online_summary(
+                                    uid
+                                )
+                                rec, o_delta, reconciled = reconcile_live_online_snapshot(
+                                    latest_snap,
+                                    prev_snap,
+                                    live_online_total=live_sum,
+                                    max_checked_epoch=max_ep,
+                                    max_checked_at=max_iso,
+                                )
+                                if not reconciled or rec is None:
+                                    return {}
+                                return {
+                                    "online_viewers_total": rec.get("online_viewers_total"),
+                                    "online_delta": o_delta,
+                                    "online_updated_at": rec.get("online_updated_at"),
+                                }
+
+                            pulse_online_payload = await asyncio.to_thread(
+                                _warm_and_summarize_pulse
+                            )
 
                         if batch_errors:
                             logger.warning(
@@ -1703,12 +1738,13 @@ class CrawlService:
                             )
 
                         self.crawling_uid = None
-                        if succeeded_items or stat_updates:
+                        if succeeded_items or stat_updates or online_backoff_bvids:
                             self._emit(
                                 "fast_pulse",
                                 uid=uid,
                                 videos_succeeded=len(succeeded_items),
                                 stats_refreshed=len(stat_updates),
+                                **pulse_online_payload,
                             )
                         else:
                             self._emit("crawl_finished", uid=uid, pulse=True)

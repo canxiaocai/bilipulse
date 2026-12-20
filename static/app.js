@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261219b";
+} from "./charts.js?v=20261220a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261219b";
+} from "./motion.js?v=20261220a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -29,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261219b";
+} from "./cache-store.js?v=20261220a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -37,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261219b").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261220a").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -2588,6 +2588,30 @@ function renderOverviewCharts(data, animate = true, { animateDuration = 520 } = 
           value: oVal,
         });
       }
+    }
+  }
+
+  const latestRef = data?.latest || state.dashboard?.latest || null;
+  if (
+    onlinePoints.length > 0 &&
+    latestRef &&
+    latestRef.online_updated_at &&
+    latestRef.online_viewers_total !== null &&
+    latestRef.online_viewers_total !== undefined
+  ) {
+    const liveVal = Number(latestRef.online_viewers_total);
+    const liveTsMs = Date.parse(latestRef.online_updated_at);
+    const lastOnlineTsMs = Date.parse(onlinePoints[onlinePoints.length - 1].ts);
+    if (
+      Number.isFinite(liveVal) &&
+      Number.isFinite(liveTsMs) &&
+      (!Number.isFinite(lastOnlineTsMs) || liveTsMs > lastOnlineTsMs)
+    ) {
+      onlinePoints.push({
+        ts: latestRef.online_updated_at,
+        time: latestRef.online_updated_at,
+        value: liveVal,
+      });
     }
   }
 
@@ -7749,10 +7773,39 @@ function connectLiveEventStream() {
       currentUid &&
       eventUid !== currentUid
     ) {
-      if (state.dashboard?.scheduler) {
-        if (state.dashboard.scheduler.crawling_uid === eventUid) {
-          state.dashboard.scheduler.crawling_uid = null;
+      if (state.dashboard?.scheduler && state.dashboard.scheduler.crawling_uid === eventUid) {
+        state.dashboard.scheduler.crawling_uid = null;
+      }
+      if (
+        payload.kind === "fast_pulse" &&
+        state.accountReorderInFlight <= 0 &&
+        "online_viewers_total" in payload &&
+        payload.online_viewers_total !== null &&
+        payload.online_viewers_total !== undefined
+      ) {
+        const patchPulseAcc = (list) => {
+          if (!Array.isArray(list)) return false;
+          const idx = list.findIndex((a) => String(a?.uid || "").trim() === eventUid);
+          if (idx < 0) return false;
+          const prevAcc = list[idx];
+          list[idx] = {
+            ...prevAcc,
+            latest_online_viewers_total: payload.online_viewers_total,
+            online_delta:
+              payload.online_delta !== undefined ? payload.online_delta : prevAcc.online_delta,
+            is_crawling: false,
+          };
+          return true;
+        };
+        const patched = patchPulseAcc(state.accounts);
+        patchPulseAcc(state.lastConfirmedAccounts);
+        if (patched) {
+          renderAccountSidebar();
+          renderCompareBoard();
+          return;
         }
+      }
+      if (state.dashboard?.scheduler) {
         renderAccountSidebar();
       }
       return;

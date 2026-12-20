@@ -14,6 +14,7 @@ from app.auth import (
     is_request_authenticated,
     refresh_admin_session_cookie_if_needed,
 )
+from app.database import reconcile_live_online_snapshot
 from app.models import AdminAuthStatus, DashboardSummary
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
@@ -381,6 +382,18 @@ def _load_dashboard_core_cached_sync(
                 and prev.get("follower_count") is not None
             ):
                 follower_delta = latest["follower_count"] - prev["follower_count"]
+        if latest is not None and hasattr(db, "get_uid_live_online_summary"):
+            live_online_total, max_checked_epoch, max_checked_at = (
+                db.get_uid_live_online_summary(active_uid)
+            )
+            latest, online_delta, _ = reconcile_live_online_snapshot(
+                latest,
+                prev,
+                live_online_total=live_online_total,
+                max_checked_epoch=max_checked_epoch,
+                max_checked_at=max_checked_at,
+            )
+        elif latest and prev:
             if (
                 latest.get("online_viewers_total") is not None
                 and prev.get("online_viewers_total") is not None

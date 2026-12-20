@@ -67,6 +67,8 @@ class SnapshotOut(BaseModel):
     follower_count: Optional[int] = None
     following_count: Optional[int] = None
     online_viewers_total: Optional[int] = None
+    online_updated_at: Optional[str] = None
+    online_updated_at_ts: Optional[int] = None
     video_count: int = 0
     videos_succeeded: int = 0
     extra_metrics: dict[str, Any] = Field(default_factory=dict)

@@ -6319,6 +6319,255 @@ def test_online_404_self_heal_cid_refresh_short_backoff_and_stats_recovery(tmp_p
     assert escalated_v["zero_online_streak"] >= 6
 
 
+def test_fast_pulse_reconciles_dashboard_accounts_and_sse_online_total(tmp_path: Path):
+    """After a fast_pulse updates T0 video counts, dashboard/accounts/SSE total must never lag behind videos."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.events import LiveEventBus
+
+    db = Database(db_path=tmp_path / "pulse_reconcile.db")
+    uid = "369098"
+    db.create_account(uid, enabled=True, set_active=True)
+
+    base_dt = datetime.now(timezone.utc).astimezone() - timedelta(minutes=4)
+    base_ts = int(base_dt.timestamp())
+    db.upsert_videos(
+        uid,
+        [
+            {
+                "bvid": "BV_hot1",
+                "aid": 1001,
+                "title": "Hot Video 1",
+                "pubdate": base_ts - 3600,
+                "play_count": 50000,
+                "cids": [{"cid": 10011, "page": 1, "part": "P1"}],
+            },
+            {
+                "bvid": "BV_hot2",
+                "aid": 1002,
+                "title": "Hot Video 2",
+                "pubdate": base_ts - 7200,
+                "play_count": 30000,
+                "cids": [{"cid": 10021, "page": 1, "part": "P1"}],
+            },
+            {
+                "bvid": "BV_warm",
+                "aid": 1003,
+                "title": "Warm Video",
+                "pubdate": base_ts - 10 * 86400,
+                "play_count": 20000,
+                "cids": [{"cid": 10031, "page": 1, "part": "P1"}],
+            },
+        ],
+        now_ts=base_ts - 600,
+    )
+
+    # Full snapshot at T0: 65 + 3 + 2 = 70 (BV_warm=2 stays T1 so fast_pulse carries it over)
+    db.insert_snapshot(
+        uid=uid,
+        follower_count=34784,
+        following_count=10,
+        online_viewers_total=70,
+        video_count=3,
+        videos_succeeded=3,
+        extra_metrics={},
+        status="success",
+        error_message=None,
+        duration_ms=100,
+        video_online_items=[
+            {"bvid": "BV_hot1", "online_count": 65, "online_raw": "66", "play_count": 50000},
+            {"bvid": "BV_hot2", "online_count": 3, "online_raw": "4", "play_count": 30000},
+            {"bvid": "BV_warm", "online_count": 2, "online_raw": "3", "play_count": 20000},
+        ],
+        collected_at=base_dt,
+    )
+
+    app = create_app(database=db, enable_scheduler=False)
+    with TestClient(app) as client:
+        # Before pulse: total is 70 and no pulse override timestamp
+        dash0 = client.get(f"/api/dashboard?uid={uid}&hours=24&max_points=480").json()
+        assert dash0["latest"]["online_viewers_total"] == 70
+        assert dash0["latest"].get("online_updated_at") is None
+
+        # Fast pulse at T0 + 2m: BV_hot1 surges to 74, BV_hot2 rises to 5 -> live total = 74 + 5 + 2 = 81
+        snap_ver_before = db.get_uid_snap_version(uid)
+        pulse_dt = base_dt + timedelta(minutes=2)
+        db.insert_video_pulse(
+            uid,
+            [
+                {"bvid": "BV_hot1", "online_count": 74, "online_raw": "75", "play_count": 51000},
+                {"bvid": "BV_hot2", "online_count": 5, "online_raw": "6", "play_count": 30100},
+            ],
+            collected_at=pulse_dt,
+        )
+        # Snapshot series cache version must stay untouched
+        assert db.get_uid_snap_version(uid) == snap_ver_before
+
+        # Dashboard KPI & accounts summary must immediately reconcile to 81 (delta +11 vs 70)
+        dash1 = client.get(f"/api/dashboard?uid={uid}&hours=24&max_points=480").json()
+        assert dash1["latest"]["online_viewers_total"] == 81
+        assert dash1["latest"]["online_updated_at"] == pulse_dt.isoformat()
+        assert dash1["online_delta"] == 11
+        top_sum = sum(v["last_online_count"] for v in dash1["top_videos"])
+        assert dash1["latest"]["online_viewers_total"] == top_sum == 81
+        assert dash1["accounts"][0]["latest_online_viewers_total"] == 81
+        assert dash1["accounts"][0]["online_delta"] == 11
+
+        # /api/accounts must also reflect 81 (warm cache AND cold cache)
+        accs_warm = client.get("/api/accounts").json()["accounts"]
+        assert accs_warm[0]["latest_online_viewers_total"] == 81
+        assert accs_warm[0]["online_delta"] == 11
+
+        # Cold-cache path in get_accounts_summary must match warm-cache path
+        db._clear_hot_caches()
+        accs_cold = db.get_accounts_summary()
+        assert accs_cold[0]["latest_online_viewers_total"] == 81
+        assert accs_cold[0]["online_delta"] == 11
+
+        # Run CrawlService.run_fast_pulse() and verify SSE fast_pulse emits reconciled total
+        bus = LiveEventBus()
+        captured: list[dict] = []
+        orig_publish = bus.publish
+
+        def spy_publish(kind: str, *, uid: str | None = None, **extra):
+            captured.append({"kind": kind, "uid": uid, **extra})
+            return orig_publish(kind, uid=uid, **extra)
+
+        bus.publish = spy_publish  # type: ignore[method-assign]
+        # Age hot video last_checked_at so they are due for fast_pulse
+        with db.connection() as conn:
+            conn.execute(
+                "UPDATE videos SET last_checked_at = ? WHERE bvid IN ('BV_hot1', 'BV_hot2')",
+                ((datetime.now(timezone.utc).astimezone() - timedelta(minutes=3)).isoformat(),),
+            )
+        db.update_settings({"interval_minutes": "5", "request_delay_ms": "50"})
+
+        def make_pulse_client(cookie: str = "", **kwargs):
+            c = AsyncMock()
+            c.__aenter__.return_value = c
+            c.__aexit__.return_value = None
+
+            async def fake_online(bvid: str, cid: int):
+                return (91, "91") if bvid == "BV_hot1" else (7, "7")
+
+            async def fake_stat(bvid: str):
+                return {"play_count": 52000, "like_count": 100, "coin_count": 20}
+
+            c.get_video_online_total.side_effect = fake_online
+            c.get_video_stat.side_effect = fake_stat
+            return c
+
+        svc = CrawlService(db, event_bus=bus)
+        with patch("app.bilibili.collectors.BilibiliClient", side_effect=make_pulse_client):
+            with patch("app.bilibili.collectors.asyncio.sleep", new=AsyncMock()):
+                pulse_res = asyncio.run(svc.run_fast_pulse())
+        assert pulse_res["skipped"] is False
+        pulse_events = [e for e in captured if e["kind"] == "fast_pulse"]
+        assert len(pulse_events) == 1
+        # (91-1) + (7-1) + 2 (T1 carryover) = 90 + 6 + 2 = 98
+        assert pulse_events[0]["online_viewers_total"] == 98
+        assert pulse_events[0]["online_delta"] == 98 - 70
+        assert pulse_events[0]["online_updated_at"]
+
+        # Subsequent full crawl clears online_updated_at and uses exact snapshot total
+        full_dt = datetime.now(timezone.utc).astimezone() + timedelta(seconds=5)
+        db.insert_snapshot(
+            uid=uid,
+            follower_count=34786,
+            following_count=10,
+            online_viewers_total=95,
+            video_count=3,
+            videos_succeeded=2,
+            extra_metrics={},
+            status="success",
+            error_message=None,
+            duration_ms=100,
+            video_online_items=[
+                {"bvid": "BV_hot1", "online_count": 85, "online_raw": "86", "play_count": 53000},
+                {"bvid": "BV_hot2", "online_count": 5, "online_raw": "6", "play_count": 30200},
+            ],
+            collected_at=full_dt,
+        )
+        dash2 = client.get(f"/api/dashboard?uid={uid}&hours=24&max_points=480").json()
+        assert dash2["latest"]["online_viewers_total"] == 95
+        assert dash2["latest"].get("online_updated_at") is None
+        assert dash2["online_delta"] == 95 - 70
+
+
+def test_backed_off_video_excluded_from_crawl_carryover(tmp_path: Path):
+    """A video whose online_backoff zeros last_online_count must not leak its stale count into carryover."""
+    from datetime import datetime, timedelta, timezone
+
+    db = Database(db_path=tmp_path / "backoff_carryover.db")
+    uid = "777888"
+    db.create_account(uid, enabled=True, set_active=True)
+    now_dt = datetime.now(timezone.utc).astimezone()
+    now_ts = int(now_dt.timestamp())
+    stale_iso = (now_dt - timedelta(minutes=10)).isoformat()
+
+    db.upsert_videos(
+        uid,
+        [
+            {
+                "bvid": "BV_alive",
+                "aid": 1,
+                "title": "Alive",
+                "pubdate": now_ts - 3600,
+                "play_count": 1000,
+                "cids": [{"cid": 11, "page": 1, "part": "P1"}],
+            },
+            {
+                "bvid": "BV_gone",
+                "aid": 2,
+                "title": "Gone",
+                "pubdate": now_ts - 3600,
+                "play_count": 1000,
+                "cids": [{"cid": 22, "page": 1, "part": "P1"}],
+            },
+        ],
+        now_ts=now_ts - 600,
+    )
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE videos SET last_online_count = 30, last_checked_at = ?, stats_synced_at = ? WHERE uid = ?",
+            (stale_iso, now_dt.isoformat(), uid),
+        )
+    db.update_settings(
+        {
+            f"last_video_sync_ts_{uid}": str(now_ts),
+            f"last_full_video_sync_ts_{uid}": str(now_ts),
+            f"video_sync_rule_{uid}": VIDEO_SYNC_RULE,
+            "request_delay_ms": "50",
+        }
+    )
+
+    def make_client(cookie: str = "", **kwargs):
+        c = AsyncMock()
+        c.__aenter__.return_value = c
+        c.__aexit__.return_value = None
+        c.get_relation_stat.return_value = {"follower": 500, "following": 5}
+        c.get_account_card.return_value = {"name": "CarryUP", "face": "", "follower": 500, "archive_count": 2}
+        c.get_video_cids.side_effect = BilibiliAPIError("missing", code=-404)
+
+        async def fake_online(bvid: str, cid: int):
+            if bvid == "BV_gone":
+                raise BilibiliAPIError("missing", code=-404)
+            return (11, "11")  # 11 - 1 = 10
+
+        c.get_video_online_total.side_effect = fake_online
+        return c
+
+    svc = CrawlService(db)
+    with patch("app.bilibili.collectors.BilibiliClient", side_effect=make_client):
+        with patch("app.bilibili.collectors.asyncio.sleep", new=AsyncMock()):
+            res = asyncio.run(svc.run_crawl(uid=uid, force_sync_videos=False))
+
+    # BV_alive = 10, BV_gone backed off -> 0; total must be 10 (NOT 10 + 30 = 40)
+    assert res["online_viewers_total"] == 10
+    assert sum(v["last_online_count"] for v in db.get_videos(uid)) == 10
+
+
+
 
 
 

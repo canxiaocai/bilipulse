@@ -342,7 +342,7 @@ def _parse_bool_setting(raw_val: Any, default: bool = True) -> bool:
     return default
 
 
-def _parse_iso_epoch(raw: Optional[str]) -> Optional[int]:
+def _parse_iso_epoch_float(raw: Optional[str]) -> Optional[float]:
     text = (raw or "").strip()
     if not text:
         return None
@@ -352,9 +352,55 @@ def _parse_iso_epoch(raw: Optional[str]) -> Optional[int]:
         dt = datetime.fromisoformat(text)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp())
+        return dt.timestamp()
     except ValueError:
         return None
+
+
+def _parse_iso_epoch(raw: Optional[str]) -> Optional[int]:
+    val = _parse_iso_epoch_float(raw)
+    return int(val) if val is not None else None
+
+
+def reconcile_live_online_snapshot(
+    latest: Optional[dict[str, Any]],
+    prev: Optional[dict[str, Any]],
+    *,
+    live_online_total: int,
+    max_checked_epoch: Optional[float],
+    max_checked_at: Optional[str],
+) -> tuple[Optional[dict[str, Any]], Optional[int], bool]:
+    """Overlay newer fast-pulse video online totals onto the latest account snapshot view."""
+    if latest is None:
+        return None, None, False
+    base_online = latest.get("online_viewers_total")
+    prev_online = prev.get("online_viewers_total") if prev else None
+    default_delta = (
+        int(base_online) - int(prev_online)
+        if base_online is not None and prev_online is not None
+        else None
+    )
+    if max_checked_epoch is None or not max_checked_at:
+        return latest, default_delta, False
+
+    snap_epoch = _parse_iso_epoch_float(latest.get("collected_at"))
+    if snap_epoch is None:
+        raw_ts = latest.get("collected_at_ts")
+        snap_epoch = float(raw_ts) if raw_ts is not None else None
+    if snap_epoch is None or max_checked_epoch <= snap_epoch:
+        return latest, default_delta, False
+
+    reconciled = dict(latest)
+    reconciled["online_viewers_total"] = int(live_online_total)
+    reconciled["online_updated_at"] = max_checked_at
+    reconciled["online_updated_at_ts"] = int(max_checked_epoch)
+    if base_online is not None:
+        live_delta: Optional[int] = int(live_online_total) - int(base_online)
+    elif prev_online is not None:
+        live_delta = int(live_online_total) - int(prev_online)
+    else:
+        live_delta = None
+    return reconciled, live_delta, True
 
 
 _NUMERIC_SETTING_BOUNDS: dict[str, int] = {
@@ -471,7 +517,17 @@ class Database:
         self._accounts_rows_cache: Optional[tuple[tuple[int, int], list[dict[str, Any]]]] = None
         self._uid_snap_series_cache: OrderedDict[str, _UidSnapSeries] = OrderedDict()
         self._uid_videos_cache: OrderedDict[
-            str, tuple[tuple[int, int], list[dict[str, Any]], list[int], list[int], list[int]]
+            str,
+            tuple[
+                tuple[int, int],
+                list[dict[str, Any]],
+                list[int],
+                list[int],
+                list[int],
+                int,
+                Optional[float],
+                Optional[str],
+            ],
         ] = OrderedDict()
         self._write_version_lock = threading.Lock()
         self._write_lock = threading.RLock()
@@ -804,19 +860,27 @@ class Database:
                     self._uid_snap_series_cache.popitem(last=False)
         return series
 
-    def _get_uid_videos_cached(
+    def _load_uid_videos_cache_entry(
         self, uid: str
-    ) -> tuple[list[dict[str, Any]], list[int], list[int], list[int]]:
-        """Return cached (raw_rows, online_play_order, play_online_order, online_pubdate_order) for uid."""
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[int],
+        list[int],
+        list[int],
+        int,
+        Optional[float],
+        Optional[str],
+    ]:
+        """Return cached video rows, sort orders, and live online summary for uid."""
         clean_uid = str(uid or "").strip()
         if not clean_uid:
-            return ([], [], [], [])
+            return ([], [], [], [], 0, None, None)
         ver = self.get_uid_videos_version(clean_uid)
         with self._hot_cache_lock:
             cached = self._uid_videos_cache.get(clean_uid)
             if cached is not None and cached[0] == ver:
                 self._uid_videos_cache.move_to_end(clean_uid)
-                return cached[1], cached[2], cached[3], cached[4]
+                return cached[1], cached[2], cached[3], cached[4], cached[5], cached[6], cached[7]
 
         select_cols = """
             bvid, uid, aid, title, pic, pubdate, duration, play_count,
@@ -839,10 +903,23 @@ class Database:
             ).fetchall()
 
         raw_items: list[dict[str, Any]] = []
+        live_online_total = 0
+        max_checked_epoch: Optional[float] = None
+        max_checked_at: Optional[str] = None
         for r in rows:
             tid_val = int(r["tid"] or 0)
             tid_v2_val = int(r["tid_v2"] or 0)
             zone = resolve_video_zone(tid_val, tid_v2_val)
+            online_val = max(0, int(r["last_online_count"] or 0))
+            checked_at = r["last_checked_at"]
+            live_online_total += online_val
+            if checked_at:
+                checked_epoch = _parse_iso_epoch_float(checked_at)
+                if checked_epoch is not None and (
+                    max_checked_epoch is None or checked_epoch > max_checked_epoch
+                ):
+                    max_checked_epoch = checked_epoch
+                    max_checked_at = str(checked_at)
             raw_items.append(
                 {
                     "bvid": r["bvid"],
@@ -865,9 +942,9 @@ class Database:
                     "zone_version": zone["zone_version"],
                     "stats_synced_at": r["stats_synced_at"],
                     "cid_count": max(1, int(r["cid_len"] or 0)),
-                    "last_online_count": int(r["last_online_count"] or 0),
+                    "last_online_count": online_val,
                     "last_online_raw": r["last_online_raw"],
-                    "last_checked_at": r["last_checked_at"],
+                    "last_checked_at": checked_at,
                 }
             )
 
@@ -897,11 +974,40 @@ class Database:
                     online_play_order,
                     play_online_order,
                     online_pubdate_order,
+                    live_online_total,
+                    max_checked_epoch,
+                    max_checked_at,
                 )
                 self._uid_videos_cache.move_to_end(clean_uid)
                 while len(self._uid_videos_cache) > HOT_VIDEOS_CACHE_MAX_UIDS:
                     self._uid_videos_cache.popitem(last=False)
-        return raw_items, online_play_order, play_online_order, online_pubdate_order
+        return (
+            raw_items,
+            online_play_order,
+            play_online_order,
+            online_pubdate_order,
+            live_online_total,
+            max_checked_epoch,
+            max_checked_at,
+        )
+
+    def _get_uid_videos_cached(
+        self, uid: str
+    ) -> tuple[list[dict[str, Any]], list[int], list[int], list[int]]:
+        """Return cached (raw_rows, online_play_order, play_online_order, online_pubdate_order) for uid."""
+        raw_items, online_play, play_online, online_pubdate, _, _, _ = (
+            self._load_uid_videos_cache_entry(uid)
+        )
+        return raw_items, online_play, play_online, online_pubdate
+
+    def get_uid_live_online_summary(
+        self, uid: str
+    ) -> tuple[int, Optional[float], Optional[str]]:
+        """Return (live_online_total, max_checked_epoch, max_checked_at) from cached video states."""
+        _, _, _, _, live_online_total, max_checked_epoch, max_checked_at = (
+            self._load_uid_videos_cache_entry(uid)
+        )
+        return live_online_total, max_checked_epoch, max_checked_at
 
     def warm_uid_video_cache(self, uid: str) -> None:
         """Warm the per-UID lightweight dashboard videos cache in memory."""
@@ -2266,6 +2372,7 @@ class Database:
 
         global_cookie = self._get_all_settings_cached().get("cookie", "").strip()
         vid_counts: dict[str, int] = {}
+        vid_live_online: dict[str, tuple[int, Optional[float], Optional[str]]] = {}
         missing_vid_uids: list[str] = []
         snaps_by_uid: dict[str, list[dict[str, Any]]] = {}
         missing_snap_uids: list[str] = []
@@ -2279,6 +2386,7 @@ class Database:
                 s_cached = self._uid_snap_series_cache.get(acc_uid)
             if v_cached is not None and v_cached[0] == v_ver:
                 vid_counts[acc_uid] = len(v_cached[1])
+                vid_live_online[acc_uid] = (v_cached[5], v_cached[6], v_cached[7])
             else:
                 missing_vid_uids.append(acc_uid)
             if s_cached is not None and s_cached.ver == s_ver:
@@ -2294,10 +2402,25 @@ class Database:
                 if missing_vid_uids:
                     placeholders = ",".join("?" for _ in missing_vid_uids)
                     for r in conn.execute(
-                        f"SELECT uid, COUNT(*) AS cnt FROM videos WHERE uid IN ({placeholders}) GROUP BY uid",
+                        f"""
+                        SELECT uid,
+                               COUNT(*) AS cnt,
+                               COALESCE(SUM(CASE WHEN last_online_count > 0 THEN last_online_count ELSE 0 END), 0) AS online_sum,
+                               MAX(last_checked_at) AS max_checked_at
+                        FROM videos
+                        WHERE uid IN ({placeholders})
+                        GROUP BY uid
+                        """,
                         missing_vid_uids,
                     ).fetchall():
-                        vid_counts[str(r["uid"])] = int(r["cnt"])
+                        r_uid = str(r["uid"])
+                        vid_counts[r_uid] = int(r["cnt"])
+                        raw_checked = r["max_checked_at"]
+                        vid_live_online[r_uid] = (
+                            int(r["online_sum"] or 0),
+                            _parse_iso_epoch_float(raw_checked),
+                            str(raw_checked) if raw_checked else None,
+                        )
                 for acc_uid in missing_snap_uids:
                     snap_rows = conn.execute(
                         """
@@ -2329,17 +2452,20 @@ class Database:
                     and prev.get("follower_count") is not None
                 ):
                     follower_delta = latest["follower_count"] - prev["follower_count"]
-                if (
-                    latest.get("online_viewers_total") is not None
-                    and prev.get("online_viewers_total") is not None
-                ):
-                    online_delta = (
-                        latest["online_viewers_total"] - prev["online_viewers_total"]
-                    )
+            live_sum, max_checked_epoch, max_checked_at = vid_live_online.get(
+                uid, (0, None, None)
+            )
+            reconciled_latest, online_delta, _ = reconcile_live_online_snapshot(
+                latest,
+                prev,
+                live_online_total=live_sum,
+                max_checked_epoch=max_checked_epoch,
+                max_checked_at=max_checked_at,
+            )
 
             vid_cnt = vid_counts.get(uid, 0)
-            if vid_cnt == 0 and latest:
-                vid_cnt = int(latest.get("video_count") or 0)
+            if vid_cnt == 0 and reconciled_latest:
+                vid_cnt = int(reconciled_latest.get("video_count") or 0)
 
             cookie_str = (acc.get("cookie") or "").strip() or global_cookie
             summaries.append(
@@ -2351,15 +2477,23 @@ class Database:
                     "cookie_preview": _mask_cookie(cookie_str),
                     "enabled": bool(acc.get("enabled")),
                     "sort_order": int(acc.get("sort_order") or 0),
-                    "latest_follower_count": latest.get("follower_count") if latest else None,
+                    "latest_follower_count": (
+                        reconciled_latest.get("follower_count") if reconciled_latest else None
+                    ),
                     "latest_online_viewers_total": (
-                        latest.get("online_viewers_total") if latest else None
+                        reconciled_latest.get("online_viewers_total")
+                        if reconciled_latest
+                        else None
                     ),
                     "follower_delta": follower_delta,
                     "online_delta": online_delta,
                     "video_count": vid_cnt,
-                    "last_crawl_at": latest.get("collected_at") if latest else None,
-                    "last_crawl_status": latest.get("status") if latest else None,
+                    "last_crawl_at": (
+                        reconciled_latest.get("collected_at") if reconciled_latest else None
+                    ),
+                    "last_crawl_status": (
+                        reconciled_latest.get("status") if reconciled_latest else None
+                    ),
                     "is_crawling": bool(crawling_uid and crawling_uid == uid),
                 }
             )
@@ -3244,7 +3378,7 @@ class Database:
                     """,
                     [(checked_iso, effective_backoff_until, checked_iso, bvid) for bvid in unique_bvids],
                 )
-        self._mark_bvids_dirty(unique_bvids, uids=affected_uids)
+        self._mark_bvids_dirty(unique_bvids, uids=affected_uids, accounts=True)
 
     def delete_stale_videos(
         self, uid: str, active_bvids: set[str], allow_empty: bool = False
@@ -3976,7 +4110,7 @@ class Database:
         self._mark_uid_dirty(
             uid,
             bvids=item_bvids,
-            accounts=False,
+            accounts=True,
             snapshots=False,
             videos=True,
         )
