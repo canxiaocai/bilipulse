@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261220a";
+} from "./charts.js?v=20261224a";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261220a";
+} from "./motion.js?v=20261224a";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -29,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261220a";
+} from "./cache-store.js?v=20261224a";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -37,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261220a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261224a").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -311,6 +311,19 @@ function fmtEpochDate(sec) {
     month: "2-digit",
     day: "2-digit",
   });
+}
+
+function fmtPubdate(sec) {
+  const n = Number(sec || 0);
+  if (!Number.isFinite(n) || n <= 0) return "--";
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return "--";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${y}-${m}-${day} ${hh}:${mm}`;
 }
 
 function fmtDuration(sec) {
@@ -2645,7 +2658,7 @@ function renderOverviewCharts(data, animate = true, { animateDuration = 520 } = 
   }
 }
 
-/* ---------- Split Dual Video Leaderboards (Online & Total Plays) ---------- */
+/* ---------- Split Dual Video Leaderboards (Online & Latest Uploads) ---------- */
 
 const LEADERBOARD_SPECS = [
   {
@@ -2656,6 +2669,8 @@ const LEADERBOARD_SPECS = [
     expandBtnId: "btnExpandOnline",
     limitKey: "onlineLimit",
     cacheKey: "onlineRowCache",
+    getSortPrimary: (v) => Math.max(0, Number(v.last_online_count || 0)),
+    getSortSecondary: (v) => Math.max(0, Number(v.play_count || 0)),
     getPrimary: (v) => Math.max(0, Number(v.last_online_count || 0)),
     getSecondary: (v) => Math.max(0, Number(v.play_count || 0)),
     formatPrimary: (val, v) => fmtVideoOnlineCount(val, v?.last_online_raw),
@@ -2670,11 +2685,14 @@ const LEADERBOARD_SPECS = [
     expandBtnId: "btnExpandPlays",
     limitKey: "playsLimit",
     cacheKey: "playsRowCache",
+    getSortPrimary: (v) => Math.max(0, Number(v.pubdate || 0)),
+    getSortSecondary: (v) => Math.max(0, Number(v.last_online_count || 0)),
     getPrimary: (v) => Math.max(0, Number(v.play_count || 0)),
     getSecondary: (v) => Math.max(0, Number(v.last_online_count || 0)),
     formatPrimary: (val) => fmtCompact(val),
     primaryUnit: "次播放",
-    formatSubMeta: (v) => `${fmtVideoOnlineCount(v.last_online_count || 0, v.last_online_raw)} 人正在看`,
+    formatSubMeta: (v) =>
+      `投稿 ${fmtPubdate(v.pubdate)} · ${fmtVideoOnlineCount(v.last_online_count || 0, v.last_online_raw)} 人正在看`,
   },
 ];
 
@@ -2834,7 +2852,7 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
   }
 
   const ratioKey = ratio.toFixed(4);
-  const sig = `${rank}|${metricVal}|${video.last_online_raw || ""}|${video.play_count || 0}|${video.last_online_count || 0}|${video.like_count || 0}|${video.coin_count || 0}|${video.play_count_7d ?? ""}|${video.play_count_7d_status || ""}|${video.zone_primary || ""}|${video.zone_sub || ""}|${video.title || ""}|${rawPic}|${ratioKey}|${video.cid_count || 1}|${video.duration || 0}`;
+  const sig = `${rank}|${metricVal}|${video.pubdate || 0}|${video.last_online_raw || ""}|${video.play_count || 0}|${video.last_online_count || 0}|${video.like_count || 0}|${video.coin_count || 0}|${video.play_count_7d ?? ""}|${video.play_count_7d_status || ""}|${video.zone_primary || ""}|${video.zone_sub || ""}|${video.title || ""}|${rawPic}|${ratioKey}|${video.cid_count || 1}|${video.duration || 0}`;
   if (row._sig === sig) {
     return row;
   }
@@ -2940,9 +2958,11 @@ function renderLeaderboardColumn(videos, spec) {
   const grid = document.getElementById(spec.gridId);
   if (!grid) return;
 
+  const sortPrimary = spec.getSortPrimary || spec.getPrimary;
+  const sortSecondary = spec.getSortSecondary || spec.getSecondary;
   const sorted = [...(videos || [])].sort((a, b) => {
-    const primaryDiff = spec.getPrimary(b) - spec.getPrimary(a);
-    return primaryDiff !== 0 ? primaryDiff : spec.getSecondary(b) - spec.getSecondary(a);
+    const primaryDiff = sortPrimary(b) - sortPrimary(a);
+    return primaryDiff !== 0 ? primaryDiff : sortSecondary(b) - sortSecondary(a);
   });
 
   const limit = Math.max(LEADERBOARD_PAGE_SIZE, Number(state[spec.limitKey] || LEADERBOARD_PAGE_SIZE));

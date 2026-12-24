@@ -85,7 +85,13 @@ def test_lightweight_video_top_limit_is_a_per_board_cap(tmp_path: Path):
         db.upsert_videos(
             "123",
             [
-                {"bvid": f"BV{i}", "aid": i, "title": str(i), "play_count": i * 100}
+                {
+                    "bvid": f"BV{i}",
+                    "aid": i,
+                    "title": str(i),
+                    "pubdate": 1700000000 + i * 3600,
+                    "play_count": (6 - i) * 100,
+                }
                 for i in range(1, 6)
             ],
         )

@@ -4,19 +4,19 @@
  * Only the static template goes into Cache Storage, never a personalized page.
  */
 
-const CACHE_VERSION = "bilipulse-shell-v20261220a";
-const ASSET_CACHE = "bilipulse-assets-v20261220a";
+const CACHE_VERSION = "bilipulse-shell-v20261224a";
+const ASSET_CACHE = "bilipulse-assets-v20261224a";
 const ALLOWED_CACHES = new Set([CACHE_VERSION, ASSET_CACHE]);
-const SHELL_URL = "/static/index.html?v=20261220a";
+const SHELL_URL = "/static/index.html?v=20261224a";
 
 const PRECACHE_URLS = [
-  "/static/tokens-layout.css?v=20261220a",
-  "/static/styles.css?v=20261220a",
-  "/static/app.js?v=20261220a",
-  "/static/cache-store.js?v=20261220a",
-  "/static/charts.js?v=20261220a",
-  "/static/motion.js?v=20261220a",
-  "/static/demo-data.js?v=20261220a",
+  "/static/tokens-layout.css?v=20261224a",
+  "/static/styles.css?v=20261224a",
+  "/static/app.js?v=20261224a",
+  "/static/cache-store.js?v=20261224a",
+  "/static/charts.js?v=20261224a",
+  "/static/motion.js?v=20261224a",
+  "/static/demo-data.js?v=20261224a",
 ];
 
 async function cachePublicShell() {

@@ -4,7 +4,7 @@
  * ResizeObserver crisp re-layout, linked crosshair sync, and sharp 0px / 45deg geometry.
  */
 
-import { prefersReducedMotion } from './motion.js?v=20261220a';
+import { prefersReducedMotion } from './motion.js?v=20261224a';
 
 /** @type {WeakMap<HTMLElement, object>} */
 const containerRegistry = new WeakMap();

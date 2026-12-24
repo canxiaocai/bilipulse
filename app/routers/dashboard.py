@@ -685,7 +685,7 @@ async def get_dashboard(
         default=None,
         ge=1,
         le=5000,
-        description="Optional per-leaderboard cap (returns union of top online and top play videos)",
+        description="Optional per-leaderboard cap (returns union of top online and latest published videos)",
     ),
     include_accounts: bool = Query(
         default=True,
@@ -1000,7 +1000,7 @@ async def get_videos(
     ),
     top_limit: Optional[int] = Query(
         default=None, ge=1, le=5000,
-        description="Lightweight only: return the union of the top N online and play videos, plus total_videos",
+        description="Lightweight only: return the union of the top N online and latest published videos, plus total_videos",
     ),
 ) -> Response:
     db = request.app.state.db

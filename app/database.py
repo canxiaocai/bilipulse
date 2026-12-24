@@ -954,9 +954,9 @@ class Database:
             key=lambda i: (raw_items[i]["last_online_count"], raw_items[i]["play_count"]),
             reverse=True,
         )
-        play_online_order = sorted(
+        pubdate_online_order = sorted(
             idxs,
-            key=lambda i: (raw_items[i]["play_count"], raw_items[i]["last_online_count"]),
+            key=lambda i: (raw_items[i]["pubdate"], raw_items[i]["last_online_count"]),
             reverse=True,
         )
         online_pubdate_order = sorted(
@@ -972,7 +972,7 @@ class Database:
                     ver,
                     raw_items,
                     online_play_order,
-                    play_online_order,
+                    pubdate_online_order,
                     online_pubdate_order,
                     live_online_total,
                     max_checked_epoch,
@@ -984,7 +984,7 @@ class Database:
         return (
             raw_items,
             online_play_order,
-            play_online_order,
+            pubdate_online_order,
             online_pubdate_order,
             live_online_total,
             max_checked_epoch,
@@ -994,11 +994,11 @@ class Database:
     def _get_uid_videos_cached(
         self, uid: str
     ) -> tuple[list[dict[str, Any]], list[int], list[int], list[int]]:
-        """Return cached (raw_rows, online_play_order, play_online_order, online_pubdate_order) for uid."""
-        raw_items, online_play, play_online, online_pubdate, _, _, _ = (
+        """Return cached (raw_rows, online_play_order, pubdate_online_order, online_pubdate_order) for uid."""
+        raw_items, online_play, pubdate_online, online_pubdate, _, _, _ = (
             self._load_uid_videos_cache_entry(uid)
         )
-        return raw_items, online_play, play_online, online_pubdate
+        return raw_items, online_play, pubdate_online, online_pubdate
 
     def get_uid_live_online_summary(
         self, uid: str
@@ -3689,7 +3689,7 @@ class Database:
     ) -> tuple[list[dict[str, Any]], int]:
         """Fetch lightweight dashboard video rows from in-memory cache with optional dual-board top-N cap."""
         effective_now_ts = int(now_ts if now_ts is not None else time.time())
-        raw_items, online_play_order, play_online_order, online_pubdate_order = (
+        raw_items, online_play_order, pubdate_online_order, online_pubdate_order = (
             self._get_uid_videos_cached(uid)
         )
         total_videos = len(raw_items)
@@ -3698,7 +3698,7 @@ class Database:
                 return ([], total_videos)
             seen_idxs: set[int] = set()
             selected_idxs: list[int] = []
-            for idx in (*online_play_order[:top_limit], *play_online_order[:top_limit]):
+            for idx in (*online_play_order[:top_limit], *pubdate_online_order[:top_limit]):
                 if idx not in seen_idxs:
                     seen_idxs.add(idx)
                     selected_idxs.append(idx)

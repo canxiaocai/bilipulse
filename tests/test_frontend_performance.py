@@ -314,3 +314,31 @@ roCallback();
 while (rafQueue.length) rafQueue.shift()();
 assert.match(container.innerHTML, /viewBox="0 0 780 430"/, "ResizeObserver must redraw on container height changes");
 """)
+
+
+def test_right_leaderboard_sorts_by_latest_pubdate_while_preserving_play_metrics():
+    run_node(r"""
+const context = vm.createContext({
+  URLSearchParams, AbortController, DOMException,
+  document: { getElementById: () => null, querySelectorAll: () => [] },
+});
+const {LEADERBOARD_SPECS: [online, latest]} = (await loadApp(context)).namespace;
+const videos = [
+  { bvid: "BVoldHit", pubdate: 1700000000, play_count: 500000, last_online_count: 80 },
+  { bvid: "BVnewestLow", pubdate: 1766500000, play_count: 1200, last_online_count: 5 },
+  { bvid: "BVmidTieLow", pubdate: 1750000000, play_count: 90000, last_online_count: 10 },
+  { bvid: "BVmidTieHigh", pubdate: 1750000000, play_count: 3000, last_online_count: 40 },
+];
+const sortLatest = [...videos].sort((a, b) => {
+  const diff = latest.getSortPrimary(b) - latest.getSortPrimary(a);
+  return diff !== 0 ? diff : latest.getSortSecondary(b) - latest.getSortSecondary(a);
+});
+assert.deepEqual(
+  sortLatest.map((v) => v.bvid),
+  ["BVnewestLow", "BVmidTieHigh", "BVmidTieLow", "BVoldHit"],
+);
+assert.equal(latest.getPrimary(videos[0]), 500000);
+assert.equal(latest.getPrimary(videos[1]), 1200);
+assert.match(latest.formatSubMeta(videos[1]), /^投稿 \d{4}-\d{2}-\d{2} \d{2}:\d{2} · 5 人正在看$/);
+assert.equal(online.getSortPrimary(videos[0]), 80);
+""")
