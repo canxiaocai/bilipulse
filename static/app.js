@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261224a";
+} from "./charts.js?v=20261224b";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261224a";
+} from "./motion.js?v=20261224b";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -29,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261224a";
+} from "./cache-store.js?v=20261224b";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -37,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261224a").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261224b").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -324,6 +324,22 @@ function fmtPubdate(sec) {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+function fmtPubdateCompact(sec) {
+  const n = Number(sec || 0);
+  if (!Number.isFinite(n) || n <= 0) return "--";
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return "--";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  if (y !== new Date().getFullYear()) {
+    return `${y}-${m}-${day}`;
+  }
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${m}-${day} ${hh}:${mm}`;
 }
 
 function fmtDuration(sec) {
@@ -2691,8 +2707,9 @@ const LEADERBOARD_SPECS = [
     getSecondary: (v) => Math.max(0, Number(v.last_online_count || 0)),
     formatPrimary: (val) => fmtCompact(val),
     primaryUnit: "次播放",
-    formatSubMeta: (v) =>
-      `投稿 ${fmtPubdate(v.pubdate)} · ${fmtVideoOnlineCount(v.last_online_count || 0, v.last_online_raw)} 人正在看`,
+    formatSubMeta: (v) => fmtPubdateCompact(v.pubdate),
+    formatSubMetaTitle: (v) =>
+      `投稿时间：${fmtPubdate(v.pubdate)} · ${fmtVideoOnlineCount(v.last_online_count || 0, v.last_online_raw)} 人正在看`,
   },
 ];
 
@@ -2900,7 +2917,15 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
     r.zoneSubEl.classList.toggle("hidden", !zone.sub);
   }
 
-  if (r.subMetricEl) r.subMetricEl.textContent = spec.formatSubMeta(video);
+  if (r.subMetricEl) {
+    r.subMetricEl.textContent = spec.formatSubMeta(video);
+    const subTitle = spec.formatSubMetaTitle ? spec.formatSubMetaTitle(video) : "";
+    if (subTitle) {
+      r.subMetricEl.title = subTitle;
+    } else {
+      r.subMetricEl.removeAttribute("title");
+    }
+  }
   if (r.durEl) r.durEl.textContent = `${Number(video.cid_count || 1)}集 · ${fmtDuration(video.duration)}`;
 
   const play7d = formatPlayCount7d(video);
