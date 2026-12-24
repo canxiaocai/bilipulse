@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261224c";
+} from "./charts.js?v=20261224d";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261224c";
+} from "./motion.js?v=20261224d";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -29,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261224c";
+} from "./cache-store.js?v=20261224d";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -37,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261224c").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261224d").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -2693,6 +2693,11 @@ const LEADERBOARD_SPECS = [
     primaryUnit: "次播放",
     formatPubdate: (v) => fmtPubdate(v.pubdate),
     formatSubMeta: (v) => `${fmtVideoOnlineCount(v.last_online_count || 0, v.last_online_raw)} 人正在看`,
+    formatSubMetaParts: (v) => ({
+      num: fmtVideoOnlineCount(v.last_online_count || 0, v.last_online_raw),
+      suffix: " 人正在看",
+      numClass: "rank-sub-num-online",
+    }),
   },
 ];
 
@@ -2916,7 +2921,20 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
   }
 
   if (r.subMetricEl) {
-    r.subMetricEl.textContent = spec.formatSubMeta(video);
+    if (spec.formatSubMetaParts) {
+      const parts = spec.formatSubMetaParts(video);
+      if (!r.subNumEl || !r.subSuffixNode) {
+        r.subMetricEl.textContent = "";
+        r.subNumEl = document.createElement("span");
+        r.subSuffixNode = document.createTextNode("");
+        r.subMetricEl.append(r.subNumEl, r.subSuffixNode);
+      }
+      r.subNumEl.className = parts.numClass || "";
+      r.subNumEl.textContent = String(parts.num ?? "");
+      r.subSuffixNode.nodeValue = String(parts.suffix ?? "");
+    } else {
+      r.subMetricEl.textContent = spec.formatSubMeta(video);
+    }
     const subTitle = spec.formatSubMetaTitle ? spec.formatSubMetaTitle(video) : "";
     if (subTitle) {
       r.subMetricEl.title = subTitle;
