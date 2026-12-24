@@ -9,14 +9,14 @@ import {
   clearChartsInGroup,
   renderLaunchBenchmarkChart,
   clearLaunchBenchmarkChart,
-} from "./charts.js?v=20261224b";
+} from "./charts.js?v=20261224c";
 import {
   animateNumber,
   runViewTransition,
   staggerEnter,
   positionSlidingIndicator,
   prefersReducedMotion,
-} from "./motion.js?v=20261224b";
+} from "./motion.js?v=20261224c";
 import {
   readBootSnapshot,
   writeBootSnapshot,
@@ -29,7 +29,7 @@ import {
   getCachedEtagEntry,
   setCachedEtagEntry,
   clearCachedEtags,
-} from "./cache-store.js?v=20261224b";
+} from "./cache-store.js?v=20261224c";
 
 let demoMod = null;
 let demoModPromise = null;
@@ -37,7 +37,7 @@ let demoModPromise = null;
 async function ensureDemoModule() {
   if (demoMod) return demoMod;
   if (!demoModPromise) {
-    demoModPromise = import("./demo-data.js?v=20261224b").then((mod) => {
+    demoModPromise = import("./demo-data.js?v=20261224c").then((mod) => {
       demoMod = mod;
       return mod;
     });
@@ -324,22 +324,6 @@ function fmtPubdate(sec) {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${y}-${m}-${day} ${hh}:${mm}`;
-}
-
-function fmtPubdateCompact(sec) {
-  const n = Number(sec || 0);
-  if (!Number.isFinite(n) || n <= 0) return "--";
-  const d = new Date(n * 1000);
-  if (Number.isNaN(d.getTime())) return "--";
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  if (y !== new Date().getFullYear()) {
-    return `${y}-${m}-${day}`;
-  }
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${m}-${day} ${hh}:${mm}`;
 }
 
 function fmtDuration(sec) {
@@ -2707,9 +2691,8 @@ const LEADERBOARD_SPECS = [
     getSecondary: (v) => Math.max(0, Number(v.last_online_count || 0)),
     formatPrimary: (val) => fmtCompact(val),
     primaryUnit: "次播放",
-    formatSubMeta: (v) => fmtPubdateCompact(v.pubdate),
-    formatSubMetaTitle: (v) =>
-      `投稿时间：${fmtPubdate(v.pubdate)} · ${fmtVideoOnlineCount(v.last_online_count || 0, v.last_online_raw)} 人正在看`,
+    formatPubdate: (v) => fmtPubdate(v.pubdate),
+    formatSubMeta: (v) => `${fmtVideoOnlineCount(v.last_online_count || 0, v.last_online_raw)} 人正在看`,
   },
 ];
 
@@ -2796,11 +2779,12 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
         <div class="rank-info-top">
           <div class="rank-info-main">
             <div class="rank-title"></div>
-            <div class="rank-zones hidden" aria-label="视频分区">
+            <div class="rank-zones hidden" aria-label="视频分区与投稿时间">
               <span class="rank-zone-badge">
                 <span class="rank-zone-primary"></span>
                 <span class="rank-zone-sub"></span>
               </span>
+              <span class="rank-pubdate mono hidden"></span>
             </div>
             <div class="rank-meta mono">
               <a class="bvid-link bvid-pill mono" href="https://www.bilibili.com/video/${encodeURIComponent(bvid)}" target="_blank" rel="noopener noreferrer">${bvidEsc}</a>
@@ -2846,6 +2830,7 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
       zoneBadgeEl: row.querySelector(".rank-zone-badge"),
       zonePrimaryEl: row.querySelector(".rank-zone-primary"),
       zoneSubEl: row.querySelector(".rank-zone-sub"),
+      pubdateEl: row.querySelector(".rank-pubdate"),
       subMetricEl: row.querySelector(".rank-sub-metric"),
       durEl: row.querySelector(".rank-dur"),
       play7dEl: row.querySelector(".rank-play7d"),
@@ -2898,13 +2883,21 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
   }
 
   const zone = formatVideoZone(video);
+  const pubdateText = spec.formatPubdate ? spec.formatPubdate(video) : "";
+  const hasPubdate = Boolean(pubdateText && pubdateText !== "--");
+  const hasZoneRow = zone.hasZone || hasPubdate;
   if (r.zonesEl) {
-    r.zonesEl.classList.toggle("hidden", !zone.hasZone);
-    if (zone.hasZone) {
+    r.zonesEl.classList.toggle("hidden", !hasZoneRow);
+    if (zone.hasZone && hasPubdate) {
+      r.zonesEl.setAttribute("aria-label", `视频分区 ${zone.fullLabel}，投稿时间 ${pubdateText}`);
+    } else if (zone.hasZone) {
       r.zonesEl.setAttribute("aria-label", `视频分区 ${zone.fullLabel}`);
+    } else if (hasPubdate) {
+      r.zonesEl.setAttribute("aria-label", `投稿时间 ${pubdateText}`);
     }
   }
   if (r.zoneBadgeEl) {
+    r.zoneBadgeEl.classList.toggle("hidden", !zone.hasZone);
     r.zoneBadgeEl.title = zone.title;
     r.zoneBadgeEl.classList.toggle("has-both", Boolean(zone.primary && zone.sub));
   }
@@ -2915,6 +2908,11 @@ function createOrUpdateRankRow(video, rank, maxMetric, spec) {
   if (r.zoneSubEl) {
     r.zoneSubEl.textContent = zone.sub;
     r.zoneSubEl.classList.toggle("hidden", !zone.sub);
+  }
+  if (r.pubdateEl) {
+    r.pubdateEl.textContent = hasPubdate ? pubdateText : "";
+    r.pubdateEl.title = hasPubdate ? `投稿时间：${pubdateText}` : "";
+    r.pubdateEl.classList.toggle("hidden", !hasPubdate);
   }
 
   if (r.subMetricEl) {

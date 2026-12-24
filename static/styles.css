@@ -1615,8 +1615,11 @@ img.rank-thumb {
 .rank-zones {
   display: flex;
   align-items: center;
+  gap: 8px;
   min-inline-size: 0;
   max-inline-size: 100%;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .rank-zones.hidden {
@@ -1626,12 +1629,28 @@ img.rank-thumb {
 .rank-zone-badge {
   display: inline-flex;
   align-items: stretch;
+  flex: 0 1 auto;
   min-inline-size: 0;
   max-inline-size: 100%;
   border: 1px solid var(--line-grid);
   background: var(--bg-void);
   font-size: 11px;
   line-height: 1.35;
+}
+
+.rank-zone-badge.hidden,
+.rank-pubdate.hidden {
+  display: none;
+}
+
+.rank-pubdate {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .rank-zone-primary {

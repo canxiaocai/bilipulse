@@ -339,7 +339,7 @@ assert.deepEqual(
 );
 assert.equal(latest.getPrimary(videos[0]), 500000);
 assert.equal(latest.getPrimary(videos[1]), 1200);
-assert.match(latest.formatSubMeta(videos[1]), /^(\d{4}-\d{2}-\d{2}|\d{2}-\d{2} \d{2}:\d{2})$/);
-assert.match(latest.formatSubMetaTitle(videos[1]), /^投稿时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} · 5 人正在看$/);
+assert.match(latest.formatPubdate(videos[1]), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+assert.equal(latest.formatSubMeta(videos[1]), "5 人正在看");
 assert.equal(online.getSortPrimary(videos[0]), 80);
 """)
