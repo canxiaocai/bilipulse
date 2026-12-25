@@ -876,6 +876,52 @@ def test_forecast_engine_direct_edge_cases():
     assert fc_already_hit["hit_probability"] == 100.0
     assert fc_already_hit["pred_p25"] >= 60000
 
+    # 4. Collinear online attribution safety:
+    #    - online terms (f_onl_g, f_onl_hld, f_onl_brk) merge into a single "online" signal
+    #    - 0 current viewers at 6h must never show a spurious upward "online_breakout" signal
+    #    - genuine >=1.0x breakout surfaces the "× 首小时" ratio concisely in the merged signal
+    fc_zero_onl = forecast_launch_72h(
+        {
+            **base_feat,
+            "play_h": 2000,
+            "max_online_h": 12,
+            "cur_online_h": 0,
+            "max_online_1h": 10,
+            "recent_vel_h": 80.0,
+        },
+        [peer1, peer2],
+        eval_hours=6.0,
+        hit_play=50000,
+        target_age_hours=6.0,
+        actual_final_play=2000,
+    )
+    zero_sigs = {s["key"]: s for s in fc_zero_onl["signals"]}
+    assert "online_breakout" not in zero_sigs
+    assert "online" in zero_sigs
+    assert zero_sigs["online"]["direction"] == "down"
+
+    fc_breakout = forecast_launch_72h(
+        {
+            **base_feat,
+            "play_h": 12000,
+            "max_online_h": 95,
+            "cur_online_h": 90,
+            "max_online_1h": 35,
+            "recent_vel_h": 3200.0,
+        },
+        [peer1, peer2],
+        eval_hours=6.0,
+        hit_play=50000,
+        target_age_hours=6.0,
+        actual_final_play=12000,
+    )
+    brk_sigs = {s["key"]: s for s in fc_breakout["signals"]}
+    assert "online_breakout" not in brk_sigs
+    assert "online" in brk_sigs
+    assert brk_sigs["online"]["direction"] == "up"
+    assert "首小时" in brk_sigs["online"]["detail"]
+
+
 
 
 

@@ -571,13 +571,26 @@ def _build_signals(
         }
     )
 
-    # 2. Online level & retention (indices 2 & 3)
-    onl_imp = contribs[2] + contribs[3]
+    # 2. Online level, peak retention & post-1h breakout (indices 2, 3 & 7)
+    # Kept in one combined attribution group because all three terms share cur_onl
+    # and exhibit collinearity (w[7] is negative in 2-6h anchors); splitting index 7
+    # out would invert the sign of "在线反超" (e.g. 0.00x showing an up-arrow).
+    onl_imp = contribs[2] + contribs[3] + contribs[7]
     cur_onl = int(round(diag["cur_onl_h"]))
     max_onl = int(round(diag["max_onl_h"]))
     if diag["cur_onl_known"] and max_onl > 0:
-        hold_pct = min(100, int(round(cur_onl * 100.0 / max_onl)))
-        onl_detail = f"当前 {cur_onl}（峰值留存 {hold_pct}%）"
+        if (
+            h >= 1.1
+            and diag["has_onl_brk"]
+            and diag["max_onl_1h"] is not None
+            and diag["max_onl_1h"] >= 1.0
+            and diag["cur_onl_h"] >= diag["max_onl_1h"]
+        ):
+            ratio = diag["cur_onl_h"] / diag["max_onl_1h"]
+            onl_detail = f"当前 {cur_onl}（{ratio:.2f}× 首小时）"
+        else:
+            hold_pct = min(100, int(round(cur_onl * 100.0 / max_onl)))
+            onl_detail = f"当前 {cur_onl}（峰值留存 {hold_pct}%）"
     else:
         onl_detail = f"峰值 {max_onl} 在线"
     candidates.append(
@@ -590,21 +603,7 @@ def _build_signals(
         }
     )
 
-    # 3. Post-1h online breakout (index 7)
-    if h >= 1.1 and diag["has_onl_brk"] and diag["max_onl_1h"] is not None and diag["max_onl_1h"] >= 1.0:
-        brk_imp = contribs[7]
-        ratio = diag["cur_onl_h"] / diag["max_onl_1h"]
-        candidates.append(
-            {
-                "key": "online_breakout",
-                "label": "在线反超",
-                "detail": f"{ratio:.2f}× 首小时峰值",
-                "direction": _direction_from_impact(brk_imp),
-                "impact": round(brk_imp, 3),
-            }
-        )
-
-    # 4. Cumulative like-rate quality (index 5) — strictly suppressed when likes unavailable
+    # 3. Cumulative like-rate quality (index 5) — strictly suppressed when likes unavailable
     if diag["has_like"] and diag["like_h"] is not None and diag["raw_play"] >= 20.0:
         lr_imp = contribs[5]
         lr_pct = min(100.0, diag["like_h"] * 100.0 / diag["raw_play"])
@@ -618,7 +617,7 @@ def _build_signals(
             }
         )
 
-    # 5. 1-4h marginal like-rate retention (index 6) — suppressed when unavailable
+    # 4. 1-4h marginal like-rate retention (index 6) — suppressed when unavailable
     if h >= 1.25 and diag["has_mlr"] and diag["mlr_ret"] is not None:
         mlr_imp = contribs[6]
         mlr_pct = int(round(diag["mlr_ret"] * 100.0))
@@ -632,7 +631,7 @@ def _build_signals(
             }
         )
 
-    # 6. BJT diurnal timing window (index 4)
+    # 5. BJT diurnal timing window (index 4)
     if h < 24.0 and abs(diag["f_diurnal"]) >= 0.12:
         diur_imp = contribs[4]
         candidates.append(
